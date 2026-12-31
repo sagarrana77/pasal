@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """
-Pasal Architecture Documentation Static Validator (Wave 0B.1)
+Pasal Architecture Documentation Static Validator (Wave 0B.2)
 Zero external dependencies; validates Markdown structure, tables, relative links/anchors,
-individual Mermaid diagrams, domain/schema/table cross-references, ADR statuses,
-5 DB roles & 4 RLS classes, 5 precision dimensions, OD-* open-decision integrity,
-security/accounting/offline invariants, unresolved placeholders, and secret hygiene.
+individual Mermaid regex syntax, domain/schema/table cross-references, ADR statuses,
+5 DB roles & 4 RLS classes, Class B per-table & Class C SQL PERMISSIVE/RESTRICTIVE alignment,
+absence of prohibited row_security=off bypass claims, Patterns A-D migrator consistency,
+5 precision dimensions, OD-* open-decision integrity, 30-case security matrix coverage,
+and secret/placeholder hygiene.
+
+NOTE: Static documentation check only — never proves runtime PostgreSQL SQL/RLS execution
+or replaces Mermaid CLI (mmdc) / CommonMark AST linting when those tools are absent.
 """
 
 import argparse
@@ -12,7 +17,7 @@ import glob
 import os
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_DOCS_DIR = os.path.join(ROOT, "docs", "architecture")
@@ -40,6 +45,29 @@ EXPECTED_DB_ROLES = [
 
 EXPECTED_RLS_CLASSES = ["Class A", "Class B", "Class C", "Class D"]
 
+EXPECTED_CLASS_B_TABLES = [
+    "platform.plans",
+    "platform.plan_entitlements",
+    "platform.platform_users",
+    "platform.platform_audit_logs",
+    "platform.platform_ledger_entries",
+    "platform.platform_ledger_lines",
+    "access.permissions",
+    "identity.users",
+    "identity.auth_identities",
+    "identity.sessions",
+    "intelligence.ai_evaluations",
+]
+
+EXPECTED_CLASS_C_TABLES = [
+    "platform.subscriptions",
+    "platform.usage_meters",
+    "platform.saas_invoices",
+    "messaging.outbox_events",
+    "messaging.inbox_messages",
+    "messaging.notification_templates",
+]
+
 EXPECTED_PRECISION_DIMENSIONS = [
     "Storage Precision",
     "Calculation Precision",
@@ -55,6 +83,18 @@ EXPECTED_OFFLINE_STATES = [
     "SETTLED",
     "POSTED",
 ]
+
+ROW_SECURITY_BYPASS_PATTERNS = [
+    re.compile(r"pg_catalog\.row_security\s+bypass", re.I),
+    re.compile(r"row_security\s*=\s*off[^.\n]{0,60}\bbypass(?:es|ing)?\b", re.I),
+    re.compile(r"\bbypass(?:es|ing)?\s+(?:rls|row[- ]level security)\b[^.\n]{0,60}\brow_security\b", re.I),
+    re.compile(r"short\s+`?pg_catalog\.row_security`?\s+bypass", re.I),
+]
+
+NEGATION_GUARD_PAT = re.compile(
+    r"\b(?:not|never|does not|do not|cannot|erroneous|misconception|prohibited|removed|rather than|causes? (?:postgresql|an error)|raises? (?:postgresql|an )?error)\b",
+    re.I,
+)
 
 
 def slugify_heading(text: str) -> str:
@@ -155,6 +195,41 @@ def _read_required_file(path: str, errors: list[str], rel_base: str) -> str:
         return f.read()
 
 
+def _check_sql_rls_composition(ti_txt: str, errors: list[str]) -> None:
+    """Parse SQL CREATE POLICY statements in tenant-isolation.md and verify role alignment."""
+    sql_blocks = re.findall(r"```sql\n(.*?)```", ti_txt, re.S)
+    sql_text = "\n".join(sql_blocks)
+
+    permissive_roles: dict[str, set[str]] = defaultdict(set)
+    restrictive_roles: dict[str, set[str]] = defaultdict(set)
+
+    policy_pat = re.compile(
+        r"CREATE\s+POLICY\s+([a-z0-9_]+)\s+ON\s+([a-z]+\.[a-z_]+)\s+"
+        r"AS\s+(PERMISSIVE|RESTRICTIVE)\s+FOR\s+[A-Z]+\s+TO\s+([a-z0-9_,\s]+?)\s+(?:USING|WITH\s+CHECK)",
+        re.I | re.S,
+    )
+    for m in policy_pat.finditer(sql_text):
+        table = m.group(2).lower()
+        ptype = m.group(3).upper()
+        roles = {r.strip() for r in m.group(4).split(",") if r.strip()}
+        if ptype == "PERMISSIVE":
+            permissive_roles[table].update(roles)
+        else:
+            restrictive_roles[table].update(roles)
+
+    global_no_public_guardrail = {"tenant.tenants"} | set(EXPECTED_CLASS_B_TABLES)
+    for tbl, r_roles in restrictive_roles.items():
+        if tbl in global_no_public_guardrail and "PUBLIC" in {r.upper() for r in r_roles}:
+            errors.append(f"tenant-isolation.md: global Class A/B table '{tbl}' must not carry TO PUBLIC restrictive guardrail")
+        for role in sorted(r_roles):
+            if role.upper() == "PUBLIC":
+                continue
+            if role not in permissive_roles.get(tbl, set()):
+                errors.append(
+                    f"tenant-isolation.md: SQL RESTRICTIVE policy on '{tbl}' targets '{role}' without matching PERMISSIVE policy"
+                )
+
+
 def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str], list[str], dict]:
     docs_dir = os.path.abspath(docs_dir)
     if rel_base is None:
@@ -205,7 +280,7 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
                     hs.add(slugify_heading(m.group(1)))
         headings_by_file[os.path.normpath(p)] = hs
 
-    # 3. Markdown syntax, tables, links, Mermaid diagrams, placeholders, secrets
+    # 3. Markdown syntax, tables, links, Mermaid diagrams, placeholders, secrets, prohibited row_security bypass claims
     mermaid_reports = []
     secret_patterns = [
         re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
@@ -220,12 +295,10 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
         txt = file_texts[p]
         lines = txt.splitlines()
 
-        # Fenced code block parity
         fence_count = sum(1 for l in lines if l.strip().startswith("```"))
         if fence_count % 2 != 0:
             errors.append(f"{rel}: odd number of code fences ({fence_count})")
 
-        # Markdown table column consistency (outside fences)
         in_fence = False
         table_cols = None
         for ln_no, line in enumerate(lines, 1):
@@ -247,6 +320,11 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
 
             if placeholder_pat.search(line):
                 warnings.append(f"{rel}:{ln_no}: placeholder token found: {s}")
+
+            # Prohibited row_security = off bypass claims
+            for rpat in ROW_SECURITY_BYPASS_PATTERNS:
+                if rpat.search(line) and not NEGATION_GUARD_PAT.search(line):
+                    errors.append(f"{rel}:{ln_no}: prohibited row_security RLS bypass claim found")
 
         for pat in secret_patterns:
             if pat.search(txt):
@@ -274,7 +352,6 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
             elif anchor and resolved in headings_by_file and anchor not in headings_by_file[resolved]:
                 errors.append(f"{rel}: broken anchor '{target}' (#{anchor} not found)")
 
-        # Individual Mermaid diagram validation
         for idx, mb in enumerate(re.finditer(r"```mermaid\n(.*?)```", txt, re.S), 1):
             m_errs = validate_mermaid_diagram(rel, idx, mb.group(1))
             header = mb.group(1).strip().splitlines()[0].strip() if mb.group(1).strip() else ""
@@ -330,7 +407,7 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
             if "Proposed (Pending Owner Approval)" not in status_line or "Approved" in status_line:
                 errors.append(f"{base}: Status must be 'Proposed (Pending Owner Approval)' and not Approved")
 
-    # 5. Five DB roles & Four RLS classes across security/DB/migration docs
+    # 5. Five DB roles, Four RLS classes, Class B per-table & Class C SQL alignment
     ti_txt = _read_required_file(os.path.join(docs_dir, "tenant-isolation.md"), errors, rel_base)
     sr_txt = _read_required_file(os.path.join(docs_dir, "security-review.md"), errors, rel_base)
     mp_txt = _read_required_file(os.path.join(docs_dir, "migration-plan.md"), errors, rel_base)
@@ -351,11 +428,63 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
         if db_txt and rls_cls not in db_txt:
             errors.append(f"database-design.md: missing RLS table class '{rls_cls}'")
 
-    # Required security invariants
     if ti_txt:
-        for token in ["FORCE ROW LEVEL SECURITY", "safe_current_tenant_uuid", "NOINHERIT", "NOBYPASSRLS", "security_invoker = true", "SET LOCAL app.current_tenant_id"]:
+        for token in [
+            "FORCE ROW LEVEL SECURITY",
+            "safe_current_tenant_uuid",
+            "NOINHERIT",
+            "NOBYPASSRLS",
+            "security_invoker = true",
+            "SET LOCAL app.current_tenant_id",
+            "row_security = off",
+        ]:
             if token not in ti_txt:
                 errors.append(f"tenant-isolation.md: missing required security invariant '{token}'")
+
+        # Every Class B table must be individually documented in tenant-isolation.md
+        for b_tbl in EXPECTED_CLASS_B_TABLES:
+            if f"`{b_tbl}`" not in ti_txt:
+                errors.append(f"tenant-isolation.md: missing individual Class B table specification '{b_tbl}'")
+
+        # Every Class C table must be explicitly documented in tenant-isolation.md
+        for c_tbl in EXPECTED_CLASS_C_TABLES:
+            if f"`{c_tbl}`" not in ti_txt:
+                errors.append(f"tenant-isolation.md: missing Class C table specification '{c_tbl}'")
+
+        _check_sql_rls_composition(ti_txt, errors)
+
+    # Security Review 30-case matrix & Class C worker alignment
+    if sr_txt:
+        for case_no in range(1, 31):
+            if f"| **{case_no}** |" not in sr_txt:
+                errors.append(f"security-review.md: missing RLS/migration verification case #{case_no}")
+
+        # Verify security-review.md matches tenant-isolation.md Class C worker denial on platform.subscriptions
+        worker_row_match = re.search(r"^\|\s*`?pasal_worker_relay`?\s*\|.*$", sr_txt, re.M)
+        if worker_row_match and ti_txt:
+            worker_row = worker_row_match.group(0)
+            if "DENIED" in ti_txt and "subscriptions" in worker_row and "DENIED" not in worker_row:
+                errors.append("security-review.md: pasal_worker_relay Class C row conflicts with tenant-isolation.md denial on subscriptions")
+
+    # Migration Plan Pattern A-D, Pattern C deferred, and pg_policies cleanup checks
+    if mp_txt:
+        for tok in ["Pattern A", "Pattern B", "Pattern C", "Pattern D", "pg_policies", "FORCE ROW LEVEL SECURITY", "NOBYPASSRLS", "row_security = off"]:
+            if tok not in mp_txt:
+                errors.append(f"migration-plan.md: missing required migration rule/pattern '{tok}'")
+        pat_c_row = re.search(r"^\|\s*\*\*Pattern C[^|]*\|\s*([^|]+)\|", mp_txt, re.M)
+        if not pat_c_row or "deferred" not in pat_c_row.group(1).lower() or "ready for wave 0c" in pat_c_row.group(1).lower().replace("not ready for wave 0c", ""):
+            errors.append("migration-plan.md: Pattern C maintenance identity must be explicitly marked DEFERRED")
+        if "rolls back" not in mp_txt.lower() and "rollback" not in mp_txt.lower():
+            errors.append("migration-plan.md: missing Pattern B failure rollback behavior")
+
+    # Consistency between migration-plan.md and acceptance reports
+    for rep_name in ["wave-0b1-acceptance-report.md", "wave-0b2-acceptance-report.md"]:
+        rep_path = os.path.join(docs_dir, rep_name)
+        if os.path.exists(rep_path):
+            with open(rep_path, encoding="utf-8") as f:
+                rep_txt = f.read()
+            if "Pattern C" in rep_txt and "deferred" not in rep_txt.lower():
+                errors.append(f"{rep_name}: must preserve Pattern C deferred status")
 
     # 6. Numeric precision dimensions & unresolved rounding policy checks
     ai_txt = _read_required_file(os.path.join(docs_dir, "accounting-invariants.md"), errors, rel_base)

@@ -1,6 +1,6 @@
 # Tenant Isolation & Database Security Architecture
 
-**Document Status:** Wave 0B.1 Architecture Closure  
+**Document Status:** Wave 0B.2 Security Policy & Migrator Consistency Closure  
 **Owner-Approved Constraint:** [ADR-003: Shared PostgreSQL Database with Strict Tenant Isolation](./adrs/ADR-003-shared-database-tenancy.md)  
 **Related Documents:** [Security Review](./security-review.md), [Access Control](./access-control.md), [Database Design](./database-design.md), [Migration Plan](./migration-plan.md)
 
@@ -8,41 +8,85 @@
 
 ## 1. Defence-in-Depth Isolation Model
 
-Pasal stores multiple restaurant tenants in a shared PostgreSQL cluster. Isolation enforces **seven interlocking defence layers**:
+Pasal stores multiple restaurant tenants in a shared PostgreSQL 16+ cluster. Isolation enforces **seven interlocking defence layers**:
 
-1. **Non-Owner, Non-Bypass Runtime Roles:** Runtime roles (`pasal_app_runtime`, `pasal_worker_relay`, `pasal_platform_runtime`, `pasal_readonly_bi`) do **not** own tables, do **not** hold `SUPERUSER`, do **not** hold `BYPASSRLS`, and are created with `NOINHERIT` (or zero unintended group memberships).
-2. **Table-Class-Accurate RLS (`ENABLE` + `FORCE ROW LEVEL SECURITY`):** Policies match the actual table scope (Class A–D below). Global tables without `tenant_id` never receive blind `tenant_id = ...` policies, and ordinary tenant tables never weaken isolation for global access.
-3. **Permissive + Restrictive Policy Composition:** In PostgreSQL, RLS with *only* `RESTRICTIVE` policies and zero `PERMISSIVE` policies denies every row (including valid same-tenant access). Every RLS-protected table therefore pairs explicit `PERMISSIVE` role-scoped policies (`OR`-combined) with `RESTRICTIVE` guardrails (`AND`-combined) where applicable.
-4. **Transaction-Local Tenant Context:** Every tenant transaction binds context strictly via `SET LOCAL` inside `BEGIN ... COMMIT/ROLLBACK`—never session-level `SET`.
-5. **Fail-Closed Context Parsing:** `NULLIF(current_setting('app.current_tenant_id', true), '')` paired with a safe UUID cast returns `NULL` on unset or malformed values, evaluating `tenant_id = NULL` to `UNKNOWN` (denied).
-6. **Composite Tenant-Aware Foreign Keys:** Child tenant tables reference `(tenant_id, parent_id)` on `target(tenant_id, id)`, preventing cross-tenant UUID linking.
-7. **Server-Side AuthZ Before DB Context:** `AccessOS` verifies identity, membership, tenant status, branch scope, permissions, and entitlements before establishing `SET LOCAL app.current_tenant_id`.
+1. **Non-Owner, Non-Bypass Runtime Roles:** Runtime roles (`pasal_app_runtime`, `pasal_worker_relay`, `pasal_platform_runtime`, `pasal_readonly_bi`) do **not** own tables, do **not** hold `SUPERUSER`, do **not** hold `BYPASSRLS` (`NOBYPASSRLS`), and are created with `NOINHERIT` and zero runtime role-to-role membership.
+2. **Owner Subject to `FORCE ROW LEVEL SECURITY`:** Even `pasal_migrator` (table owner, `NOSUPERUSER`, `NOBYPASSRLS`, `NOINHERIT`) is bound by `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` on DML. `FORCE ROW LEVEL SECURITY` never confers `BYPASSRLS`, and PostgreSQL `row_security = off` **never** disables or bypasses RLS (when a policy applies, `row_security = off` raises an error rather than returning unrestricted rows; see [Migration Plan](./migration-plan.md)).
+3. **Table-Class-Accurate `PERMISSIVE` + `RESTRICTIVE` Composition:** In PostgreSQL, effective row access equals `(any matching PERMISSIVE policy for the role) AND (all matching RESTRICTIVE policies for the role)`. A table with *only* `RESTRICTIVE` policies denies 100% of queries; conversely, a role targeted by a `RESTRICTIVE` policy without an explicit `PERMISSIVE` policy is still denied. Every role authorized to query or mutate a Class A–D table receives explicit `PERMISSIVE` policy coverage alongside appropriate `RESTRICTIVE` guardrails.
+4. **Transaction-Local Tenant Context:** Every tenant transaction binds context strictly via `SET LOCAL app.current_tenant_id = '<uuid>'` inside `BEGIN ... COMMIT/ROLLBACK`—never session-level `SET`.
+5. **Fail-Closed Context Parsing:** `app_security.safe_current_tenant_uuid()` validates UUID format via regex before casting and returns `NULL` on unset or malformed values, evaluating `tenant_id = NULL` to `UNKNOWN` (denied).
+6. **Composite Tenant-Aware Foreign Keys:** Class D child tables reference `(tenant_id, parent_id)` on `target(tenant_id, id)`, preventing cross-tenant UUID linking.
+7. **Server-Side AuthZ Before DB Context:** `AccessOS` verifies identity, membership, tenant status, branch scope, permissions, and entitlements before establishing `SET LOCAL`.
 
 ---
 
 ## 2. Four-Class Table Classification & Effective RLS Policies
 
-Not all tables in Pasal carry a `tenant_id` column. Policies are strictly classified into four categories:
+Not all tables in Pasal carry a `tenant_id` column. Policies are strictly separated into **four table classes** across all 82 logical tables and 10 child tables ([Database Design](./database-design.md)):
 
-| Class | Scope & Identifier | Representative Tables | RLS & `FORCE RLS` | Permissive Policy | Restrictive Guardrail |
-|---|---|---|---|---|---|
-| **Class A: Global Tenant Directory** | Global registry keyed by `id` (no `tenant_id` column) | `tenant.tenants` | `ENABLE` + `FORCE` | 1) `pasal_platform_runtime`: `FOR ALL` (governance/lifecycle)<br>2) `pasal_app_runtime`, `pasal_worker_relay`: `FOR SELECT` where `id = safe_current_tenant_uuid()` | None `TO PUBLIC` with `tenant_id` (would fail/block platform governance); role separation enforced via explicit `PERMISSIVE` policies + column/DML grants |
-| **Class B: Global Platform & Reference Tables** | Global shared or platform-only (no `tenant_id` column, or `tenant_id NULL` global rows) | `platform.plans`, `platform.plan_entitlements`, `platform.platform_users`, `platform.platform_audit_logs`, `platform.platform_ledger_entries`, `platform.platform_ledger_lines`, `access.permissions`, `identity.users`, `identity.auth_identities`, `identity.sessions`, `intelligence.ai_evaluations` | `ENABLE` + `FORCE` on `platform.*` & `identity.*`; read-only `access.permissions` | `pasal_platform_runtime` owns `platform.*` CRUD (`platform_audit_logs` `INSERT`-only); `pasal_app_runtime` gets narrow `SELECT` on `plans`, `plan_entitlements`, `permissions`, and `IdentityOS`-scoped `users`/`auth_identities`/`sessions` | Never apply a `TO PUBLIC` `tenant_id` restrictive policy to Class B tables |
-| **Class C: Tenant-Scoped Platform & Mixed Queue Tables** | Platform-managed per tenant (`tenant_id NOT NULL`) or mixed queue (`tenant_id NULL` for platform events) | `platform.subscriptions`, `platform.usage_meters`, `platform.saas_invoices`, `messaging.outbox_events`, `messaging.inbox_messages`, `messaging.notification_templates` | `ENABLE` + `FORCE` | 1) `pasal_app_runtime`: `tenant_id = safe_current_tenant_uuid()` (plus global-fallback `tenant_id IS NULL` read-only on `notification_templates`)<br>2) `pasal_platform_runtime`: `FOR ALL` on `platform.subscriptions`, `usage_meters`, `saas_invoices` (governance/billing)<br>3) `pasal_worker_relay`: narrow dispatch `SELECT`/`UPDATE` on `messaging.outbox_events` | **Role-targeted** `RESTRICTIVE` policy `TO pasal_app_runtime` enforcing `tenant_id = safe_current_tenant_uuid()` on `subscriptions`/`usage_meters`/`saas_invoices` (never `TO PUBLIC`, so `pasal_platform_runtime` is not blocked) |
-| **Class D: Ordinary Tenant-Scoped Business Tables** | Strictly tenant-owned (`tenant_id UUID NOT NULL`) | All operational tables in `tenant` (`branches`, `business_settings`, `tax_profiles`), `identity.devices`, `access` (except `permissions`), `catalog.*`, `sales.*`, `service.*`, `kitchen.*`, `inventory.*`, `procurement.*`, `finance.*`, `people.*`, `intelligence` (`ai_tasks`, `ai_generations`, `ai_proposals`, `ai_usage_ledger`), `messaging` (`notification_preferences`, `notifications`, `integrations`, `webhook_deliveries`) | `ENABLE` + `FORCE` | `PERMISSIVE` `FOR ALL` `TO pasal_app_runtime, pasal_worker_relay` where `tenant_id = safe_current_tenant_uuid()` (and `pasal_readonly_bi` `FOR SELECT` on approved non-PII tables/views) | `RESTRICTIVE` `FOR ALL` `TO PUBLIC` where `tenant_id = safe_current_tenant_uuid()` — guarantees zero cross-tenant access even if a future branch/role permissive policy is added |
+### 2.1 Class A — Global Tenant Directory (`tenant.tenants`)
 
-### 2.1 Canonical SQL Policy Patterns (Wave 0C+ DDL Templates — Not Executed in Wave 0B.1)
+- **Table Characteristics:** Global tenant registry keyed by `id UUID PK` (no `tenant_id` column). `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` enabled.
+- **Guardrail Rule:** Never apply a `TO PUBLIC` `tenant_id = ...` policy to `tenant.tenants` (column does not exist, and platform onboarding/lifecycle must stay separate from tenant operational books).
+- **Exact Role Permissions on `tenant.tenants`:**
+  - `pasal_migrator`: Table owner (DDL allowed; `NOSUPERUSER`, `NOBYPASSRLS`). Subject to `FORCE RLS` on DML; Pattern D global migration policy (`TO pasal_migrator`) applies only during declarative bootstrap/seed migrations (`DELETE` disallowed).
+  - `pasal_platform_runtime`: Grants `SELECT, INSERT, UPDATE` (`DELETE` revoked — offboarding transitions `lifecycle_status` cleanly). `PERMISSIVE FOR SELECT, INSERT, UPDATE TO pasal_platform_runtime USING (true) WITH CHECK (true)`.
+  - `pasal_app_runtime`: Grant `SELECT (id, slug, legal_name, trade_name, pan_vat_no, country_code, default_currency, timezone, lifecycle_status)` only (`INSERT`/`UPDATE`/`DELETE` denied). `PERMISSIVE FOR SELECT TO pasal_app_runtime USING (id = app_security.safe_current_tenant_uuid())`.
+  - `pasal_worker_relay`: Grant `SELECT (id, default_currency, timezone, lifecycle_status)` only (`INSERT`/`UPDATE`/`DELETE` denied). `PERMISSIVE FOR SELECT TO pasal_worker_relay USING (id = app_security.safe_current_tenant_uuid())`.
+  - `pasal_readonly_bi`: **DENIED** (zero `USAGE` on `tenant`, zero table grants, zero permissive policy).
+
+### 2.2 Class B — Global Platform, Identity & Reference Tables (Per-Table Audit)
+
+Class B tables have **distinct data sensitivities and access patterns** and never share a single generic policy. All Class B tables enforce `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` and **never** carry a `TO PUBLIC` `tenant_id` policy:
+
+| Class B Table | Category & Sensitivity | `ENABLE` & `FORCE RLS` | `pasal_app_runtime` | `pasal_platform_runtime` | `pasal_worker_relay` | `pasal_readonly_bi` | Immutability / Notes |
+|---|---|---|---|---|---|---|---|
+| `platform.plans` | Global catalog (non-PII) | Yes / Yes | `SELECT` only (`USING (true)`) | `SELECT, INSERT, UPDATE` (`USING (true)`) | `SELECT` only (`USING (true)`) | **DENIED** | Deactivate via `is_active = false`; `DELETE` denied |
+| `platform.plan_entitlements` | Global catalog (non-PII) | Yes / Yes | `SELECT` only (`USING (true)`) | `SELECT, INSERT, UPDATE, DELETE` (`USING (true)`) | `SELECT` only (`USING (true)`) | **DENIED** | Step 6 entitlement catalog; `pasal_migrator` Pattern D seed |
+| `platform.platform_users` | Platform-only operator directory (High PII/Auth) | Yes / Yes | **DENIED** (no grant, no policy) | `SELECT, INSERT, UPDATE` (`USING (true)`) | **DENIED** | **DENIED** | `DELETE` denied; platform MFA operators only |
+| `platform.platform_audit_logs` | Platform-only governance audit (**Append-only**) | Yes / Yes | **DENIED** | `SELECT, INSERT` only (`USING (true)`) | **DENIED** | **DENIED** | `UPDATE`/`DELETE` revoked from all roles + immutability trigger |
+| `platform.platform_ledger_entries` | Platform-only SaaS books header (**Immutable once `POSTED`**) | Yes / Yes | **DENIED** | `SELECT, INSERT`; `UPDATE` `DRAFT` only | **DENIED** | **DENIED** | `DELETE` revoked; trigger blocks changes once `POSTED` |
+| `platform.platform_ledger_lines` | Platform-only SaaS books lines (**Immutable once `POSTED`**) | Yes / Yes | **DENIED** | `SELECT, INSERT`; `UPDATE` while header `DRAFT` | **DENIED** | **DENIED** | `DELETE` revoked; `SUM(debit) == SUM(credit)` deferred check |
+| `access.permissions` | Global RBAC permission catalog (Reference) | Yes / Yes | `SELECT` only (`USING (true)`) | `SELECT` only (`USING (true)`) | `SELECT` only (`USING (true)`) | **DENIED** | Schema-release seeded by `pasal_migrator` (Pattern D) |
+| `identity.users` | Global auth subjects (High PII) | Yes / Yes | `SELECT` (actor or active-tenant member); `UPDATE` own `id` only; `INSERT` via `IdentityOS` (`pasal_secdef_owner`) | `SELECT (id, primary_email, display_name, status)` for platform-user / onboarding link | `SELECT (id, preferred_locale, status)` for active-tenant members inside `withTenantContext` | **DENIED** | `DELETE` denied (pseudonymization workflow only) |
+| `identity.auth_identities` | Global credential links (**Critical auth secret boundary**) | Yes / Yes | `SELECT (id, user_id, provider)` own `user_id` only; pre-tenant lookup strictly via `pasal_secdef_owner` `SECURITY DEFINER`; `INSERT`/`UPDATE` own `user_id` | **DENIED** direct table access (platform auth uses `pasal_secdef_owner` lookup primitive) | **DENIED** | **DENIED** | PIN hash columns isolated from general reads; `DELETE` denied |
+| `identity.sessions` | Global/tenant-context active sessions | Yes / Yes | `SELECT, INSERT, UPDATE` scoped to `user_id = safe_current_actor_uuid() AND (active_tenant_id IS NULL OR active_tenant_id = safe_current_tenant_uuid())` | `SELECT, INSERT, UPDATE` scoped to own `user_id = safe_current_actor_uuid()` | **DENIED** | **DENIED** | `DELETE` denied; revoked via `revoked_at` |
+| `intelligence.ai_evaluations` | Mixed AI eval scores (`tenant_id NULL` platform benchmarks + tenant evals) | Yes / Yes | `SELECT, INSERT` strictly `tenant_id = safe_current_tenant_uuid()` (`tenant_id IS NULL` hidden) | `SELECT, INSERT` (`USING (true)` on non-PII evals) | `INSERT` strictly `tenant_id = safe_current_tenant_uuid()` in async eval TX | **DENIED** | `UPDATE`/`DELETE` denied (`Append-only` quality trace) |
+
+### 2.3 Class C — Mixed & Tenant-Scoped Platform Tables (Reconciled Worker Boundaries)
+
+Every Class C table enforces `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` and targets **only** authorized roles on its `RESTRICTIVE` guardrails (never `TO PUBLIC` where global/platform governance or dispatch workers operate).
+
+**Explicit Resolution of the `platform.subscriptions` Worker Policy Defect:**
+- `platform.subscriptions`, `platform.usage_meters`, and `platform.saas_invoices` are governed synchronously by `PlatformOS`/`SubscriptionOS` (`pasal_platform_runtime`) and read/metered synchronously by tenant API handlers (`pasal_app_runtime`). **`pasal_worker_relay` does NOT need direct access to these three tables.**
+- Accordingly, `pasal_worker_relay` receives **zero** grants, **no** `PERMISSIVE` policy, and is **removed** from the `RESTRICTIVE` policies on `platform.subscriptions`, `platform.usage_meters`, and `platform.saas_invoices`. Any worker read against those tables fails cleanly (`permission denied`).
+- Conversely, `pasal_worker_relay` **IS** explicitly authorized with both `PERMISSIVE` and `RESTRICTIVE` policies on `messaging.outbox_events`, `messaging.inbox_messages`, and `messaging.notification_templates`:
+
+| Class C Table | `pasal_app_runtime` Effective Policy | `pasal_platform_runtime` Effective Policy | `pasal_worker_relay` Effective Policy |
+|---|---|---|---|
+| `platform.subscriptions` | `SELECT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT, UPDATE` (`PERMISSIVE`: `true`; `DELETE` denied) | **DENIED** (no grant, no `PERMISSIVE`, not in `RESTRICTIVE`) |
+| `platform.usage_meters` | `SELECT, INSERT, UPDATE` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT, UPDATE` (`PERMISSIVE`: `true`; `DELETE` denied) | **DENIED** (no grant, no policy) |
+| `platform.saas_invoices` | `SELECT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT`; `UPDATE` pre-`ISSUED` (`PERMISSIVE`: `true`) | **DENIED** (no grant, no policy) |
+| `messaging.outbox_events` | `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT` (`PERMISSIVE`: `tenant_id IS NULL` for platform events; `SELECT` envelope) | **AUTHORIZED:** `SELECT, UPDATE (status, attempts, next_retry_at)` (`PERMISSIVE FOR SELECT, UPDATE TO pasal_worker_relay USING (true) WITH CHECK (status IN ('PENDING','PUBLISHED','FAILED','DLQ'))`) |
+| `messaging.inbox_messages` | `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT` (`PERMISSIVE`: `true`) | **AUTHORIZED:** `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `(tenant_id IS NULL AND safe_current_tenant_uuid() IS NULL) OR tenant_id = safe_current_tenant_uuid()`) |
+| `messaging.notification_templates` | `SELECT` (`tenant_id IS NULL OR tenant_id = safe_current_tenant_uuid()`); `INSERT, UPDATE, DELETE` (`tenant_id = safe_current_tenant_uuid()`) via paired `PERMISSIVE` + `RESTRICTIVE` | `SELECT, INSERT, UPDATE, DELETE` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id IS NULL` global defaults only) | **AUTHORIZED:** `SELECT` only (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id IS NULL OR tenant_id = safe_current_tenant_uuid()`) |
+
+### 2.4 Class D — Ordinary Tenant-Owned Business Tables
+
+- **Scope:** All 62 remaining logical tables + 8 Class D child tables carrying `tenant_id UUID NOT NULL` (`identity.devices`, `tenant.branches/business_settings/tax_profiles`, `access.*` except `permissions`, `catalog.*`, `sales.*`, `service.*`, `kitchen.*`, `inventory.*`, `procurement.*`, `finance.*`, `people.*`, `intelligence` except `ai_evaluations`, `messaging.notifications/notification_preferences/integrations/webhook_deliveries`).
+- **Standard Policy Pair:** `ENABLE` + `FORCE ROW LEVEL SECURITY`, `PERMISSIVE FOR ALL TO pasal_app_runtime, pasal_worker_relay` (`tenant_id = safe_current_tenant_uuid()`) paired with `RESTRICTIVE FOR ALL TO PUBLIC` (`tenant_id = safe_current_tenant_uuid()`).
+- **`TO PUBLIC` Placement Invariant:** The `TO PUBLIC` tenant guardrail is valid **only** on Class D tables (all of which define `tenant_id UUID NOT NULL`) and **must never** be attached to Class A, Class B, or mixed Class C tables.
+- **Immutability & BI Subgroups:**
+  - `pasal_app_runtime` has `UPDATE, DELETE` revoked (backed by immutability triggers) on `access.audit_logs`, `inventory.movements`, `finance.journal_entries`, `finance.journal_lines`, and post-`ISSUED` `sales.invoices` / `sales.credit_notes`.
+  - `pasal_platform_runtime` holds **zero** default grants and **zero** permissive policies on Class D tables.
+  - `pasal_readonly_bi` holds **zero** write grants and **zero** direct PII table grants; reads only approved non-PII `WITH (security_invoker = true)` views in `reporting` under active `SET LOCAL app.current_tenant_id`.
+
+### 2.5 Canonical SQL Policy Patterns (Wave 0C+ DDL Templates — Not Executed in Wave 0B.2)
 
 ```sql
--- Safe fail-closed UUID helper (returns NULL on unset or malformed input, never leaks via error)
--- Owned by pasal_migrator; SECURITY INVOKER; fixed search_path.
+-- Safe fail-closed UUID helpers (owned by pasal_migrator; SECURITY INVOKER; fixed search_path)
 CREATE OR REPLACE FUNCTION app_security.safe_current_tenant_uuid()
-RETURNS uuid
-LANGUAGE sql
-STABLE
-SECURITY INVOKER
-SET search_path = pg_catalog
-AS $$
+RETURNS uuid LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
   SELECT CASE
     WHEN NULLIF(current_setting('app.current_tenant_id', true), '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     THEN NULLIF(current_setting('app.current_tenant_id', true), '')::uuid
@@ -50,81 +94,181 @@ AS $$
   END;
 $$;
 
--- CLASS D Example (sales.orders): Permissive Role Access + Restrictive Tenant Guardrail
-ALTER TABLE sales.orders ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sales.orders FORCE ROW LEVEL SECURITY;
+CREATE OR REPLACE FUNCTION app_security.safe_current_actor_uuid()
+RETURNS uuid LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+  SELECT CASE
+    WHEN NULLIF(current_setting('app.current_actor_id', true), '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    THEN NULLIF(current_setting('app.current_actor_id', true), '')::uuid
+    ELSE NULL
+  END;
+$$;
 
-CREATE POLICY orders_app_worker_permissive ON sales.orders
-  AS PERMISSIVE FOR ALL
-  TO pasal_app_runtime, pasal_worker_relay
-  USING (tenant_id = app_security.safe_current_tenant_uuid())
-  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
-
-CREATE POLICY orders_tenant_guardrail_restrictive ON sales.orders
-  AS RESTRICTIVE FOR ALL
-  TO PUBLIC
-  USING (tenant_id = app_security.safe_current_tenant_uuid())
-  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
-
--- CLASS A Example (tenant.tenants): Global Directory without tenant_id column
+-- CLASS A (tenant.tenants): Global directory; no TO PUBLIC tenant_id guardrail
 ALTER TABLE tenant.tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenant.tenants FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY tenants_platform_governance_permissive ON tenant.tenants
-  AS PERMISSIVE FOR ALL
-  TO pasal_platform_runtime
-  USING (true)
-  WITH CHECK (true);
+CREATE POLICY tenants_platform_governance ON tenant.tenants
+  AS PERMISSIVE FOR ALL TO pasal_platform_runtime
+  USING (true) WITH CHECK (true);
 
-CREATE POLICY tenants_app_own_read_permissive ON tenant.tenants
-  AS PERMISSIVE FOR SELECT
-  TO pasal_app_runtime, pasal_worker_relay
+CREATE POLICY tenants_runtime_self_read ON tenant.tenants
+  AS PERMISSIVE FOR SELECT TO pasal_app_runtime, pasal_worker_relay
   USING (id = app_security.safe_current_tenant_uuid());
 
--- CLASS C Example (platform.subscriptions): Tenant Runtime Scoped + Platform Governance Allowed
+-- CLASS B Example (access.permissions vs platform.platform_users vs identity.users)
+ALTER TABLE access.permissions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE access.permissions FORCE ROW LEVEL SECURITY;
+CREATE POLICY permissions_ref_read ON access.permissions
+  AS PERMISSIVE FOR SELECT TO pasal_app_runtime, pasal_platform_runtime, pasal_worker_relay
+  USING (true);
+
+ALTER TABLE platform.platform_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE platform.platform_users FORCE ROW LEVEL SECURITY;
+CREATE POLICY platform_users_platform_only ON platform.platform_users
+  AS PERMISSIVE FOR ALL TO pasal_platform_runtime
+  USING (true) WITH CHECK (true);
+
+ALTER TABLE identity.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE identity.users FORCE ROW LEVEL SECURITY;
+CREATE POLICY users_actor_or_tenant_member_read ON identity.users
+  AS PERMISSIVE FOR SELECT TO pasal_app_runtime
+  USING (
+    id = app_security.safe_current_actor_uuid()
+    OR EXISTS (
+      SELECT 1 FROM access.memberships m
+      WHERE m.user_id = identity.users.id
+        AND m.tenant_id = app_security.safe_current_tenant_uuid()
+    )
+  );
+CREATE POLICY users_self_update ON identity.users
+  AS PERMISSIVE FOR UPDATE TO pasal_app_runtime
+  USING (id = app_security.safe_current_actor_uuid())
+  WITH CHECK (id = app_security.safe_current_actor_uuid());
+CREATE POLICY users_worker_locale_read ON identity.users
+  AS PERMISSIVE FOR SELECT TO pasal_worker_relay
+  USING (
+    EXISTS (
+      SELECT 1 FROM access.memberships m
+      WHERE m.user_id = identity.users.id
+        AND m.tenant_id = app_security.safe_current_tenant_uuid()
+    )
+  );
+CREATE POLICY users_platform_link_read ON identity.users
+  AS PERMISSIVE FOR SELECT TO pasal_platform_runtime
+  USING (true);
+
+-- CLASS C Example (platform.subscriptions): Worker explicitly excluded from both PERMISSIVE & RESTRICTIVE
 ALTER TABLE platform.subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform.subscriptions FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY subscriptions_app_read_permissive ON platform.subscriptions
-  AS PERMISSIVE FOR SELECT
-  TO pasal_app_runtime, pasal_worker_relay
+  AS PERMISSIVE FOR SELECT TO pasal_app_runtime
   USING (tenant_id = app_security.safe_current_tenant_uuid());
 
 CREATE POLICY subscriptions_app_restrictive ON platform.subscriptions
-  AS RESTRICTIVE FOR ALL
-  TO pasal_app_runtime, pasal_worker_relay
+  AS RESTRICTIVE FOR ALL TO pasal_app_runtime
   USING (tenant_id = app_security.safe_current_tenant_uuid())
   WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
 
 CREATE POLICY subscriptions_platform_permissive ON platform.subscriptions
-  AS PERMISSIVE FOR ALL
-  TO pasal_platform_runtime
-  USING (true)
-  WITH CHECK (true);
+  AS PERMISSIVE FOR ALL TO pasal_platform_runtime
+  USING (true) WITH CHECK (true);
+
+-- CLASS C Example (messaging.outbox_events): Worker explicitly authorized for relay dispatch
+ALTER TABLE messaging.outbox_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE messaging.outbox_events FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY outbox_app_tenant_permissive ON messaging.outbox_events
+  AS PERMISSIVE FOR SELECT TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY outbox_app_tenant_insert_permissive ON messaging.outbox_events
+  AS PERMISSIVE FOR INSERT TO pasal_app_runtime
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY outbox_app_tenant_restrictive ON messaging.outbox_events
+  AS RESTRICTIVE FOR ALL TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+
+CREATE POLICY outbox_worker_relay_permissive ON messaging.outbox_events
+  AS PERMISSIVE FOR SELECT TO pasal_worker_relay
+  USING (true);
+CREATE POLICY outbox_worker_relay_update_permissive ON messaging.outbox_events
+  AS PERMISSIVE FOR UPDATE TO pasal_worker_relay
+  USING (true) WITH CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED', 'DLQ'));
+
+CREATE POLICY outbox_platform_events_permissive ON messaging.outbox_events
+  AS PERMISSIVE FOR INSERT TO pasal_platform_runtime
+  WITH CHECK (tenant_id IS NULL);
+CREATE POLICY outbox_platform_select_permissive ON messaging.outbox_events
+  AS PERMISSIVE FOR SELECT TO pasal_platform_runtime
+  USING (tenant_id IS NULL);
+
+-- CLASS D Example (sales.orders): Paired role PERMISSIVE + TO PUBLIC RESTRICTIVE guardrail
+ALTER TABLE sales.orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sales.orders FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY orders_runtime_permissive ON sales.orders
+  AS PERMISSIVE FOR ALL TO pasal_app_runtime, pasal_worker_relay
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+
+CREATE POLICY orders_public_tenant_guardrail_restrictive ON sales.orders
+  AS RESTRICTIVE FOR ALL TO PUBLIC
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
 ```
 
 ---
 
-## 3. Explicit Database Roles, Inheritance & Object Grants
+## 3. Canonical Five-Role Effective-Access Matrix & Object Hardening
 
-| PostgreSQL Role | Attributes & Inheritance | Schema `USAGE` | Table / Column / Sequence / Function Privileges | Explicitly Denied |
+Every role uses `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`, zero implicit `PUBLIC` access, and explicit schema `USAGE` + object grants.
+
+### 3.1 Role Baseline, Schema `USAGE`, Sequence & Function Grants
+
+| Role | Role Attributes | Schema `USAGE` Granted | Function & Sequence Privileges | `PUBLIC` / Inheritance Hardening |
 |---|---|---|---|---|
-| `pasal_migrator` | `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; table owner | All 14 schemas + `app_security` | DDL (`CREATE`, `ALTER`, `DROP`, `GRANT`, `CREATE POLICY`); subject to `FORCE ROW LEVEL SECURITY` on DML (see [Migration Plan](./migration-plan.md)) | Cannot act as API runtime; never granted `SUPERUSER` or `BYPASSRLS` |
-| `pasal_app_runtime` | `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `identity`, `tenant`, `access`, `catalog`, `sales`, `service`, `kitchen`, `inventory`, `procurement`, `finance`, `people`, `intelligence`, `messaging`, `app_security`, `platform` (`USAGE` only) | CRUD on Class D via RLS; `SELECT` on `tenant.tenants` (own `id`), `platform.plans`, `plan_entitlements`, `access.permissions`, `platform.subscriptions` (own `tenant_id`); `SELECT`/`UPDATE` `usage_meters` (own `tenant_id`); `USAGE` on operational sequences; `EXECUTE` on `app_security.safe_current_tenant_uuid()` | `UPDATE`/`DELETE` revoked on `finance.journal_entries`, `finance.journal_lines`, `access.audit_logs`, `inventory.movements`; zero write access to `platform.plans`, `platform_users`, `platform_ledger_*` |
-| `pasal_platform_runtime` | `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `platform`, `tenant` (directory only), `identity` (minimal link lookup), `messaging` (integration health), `app_security` | Full CRUD on `platform.*` (`platform_audit_logs` `INSERT`/`SELECT` only); `SELECT`/`INSERT`/`UPDATE` on `tenant.tenants` (lifecycle & onboarding metadata); audited break-glass support procedure only | **Zero default access** to `sales.*`, `finance.*`, `inventory.*`, `kitchen.*`, `people.*`, `catalog.*`, `service.*`, `procurement.*`; cannot delete `platform_audit_logs` |
-| `pasal_worker_relay` | `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `messaging`, `app_security` + operational schemas needed by consumers | Narrow `SELECT`/`UPDATE` on `messaging.outbox_events` dispatch envelope; per-event `withTenantContext` execution inside single-tenant TX for `inbox_messages`, `notifications`, and async consumers | Cannot span multiple tenants in one TX; cannot modify `platform.plans` or `finance.journal_entries` directly outside `FinanceOS` contract |
-| `pasal_readonly_bi` | `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | Reporting view schema (`reporting` / approved views) + `app_security` | `SELECT` **only** on explicitly approved non-PII `WITH (security_invoker = true)` views under active `SET LOCAL app.current_tenant_id` | Zero `INSERT`/`UPDATE`/`DELETE`; zero direct base-table access to `identity.users`, `access.*`, or raw PII |
+| `pasal_migrator` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; object owner | All 14 schemas + `app_security` + `reporting` | Owner DDL (`CREATE`, `ALTER`, `DROP`, `GRANT`, `CREATE POLICY`); Pattern A/B/D DML strictly bound by `FORCE RLS` | Executes `ALTER DEFAULT PRIVILEGES FOR ROLE pasal_migrator REVOKE ALL ... FROM PUBLIC` |
+| `pasal_app_runtime` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `identity`, `tenant`, `access`, `catalog`, `sales`, `service`, `kitchen`, `inventory`, `procurement`, `finance`, `people`, `intelligence`, `messaging`, `app_security`, `platform` (`USAGE` only for `plans`/`subscriptions`/`usage_meters`/`saas_invoices`) | `EXECUTE` on `app_security.safe_current_*` + explicit `pasal_secdef_owner` login/webhook primitives; `USAGE` on operational sequences only | Zero membership in/from any other role; zero `reporting` schema `USAGE` unless API needs it |
+| `pasal_platform_runtime` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `platform`, `tenant` (`tenants` only), `access` (`permissions` only), `identity` (`users` col read), `intelligence` (`ai_evaluations`), `messaging` (platform events/templates), `app_security` | `EXECUTE` on `app_security.safe_current_*` + explicit platform auth lookup; `USAGE` on `platform` sequences | Zero `USAGE` on `sales`, `finance`, `inventory`, `kitchen`, `procurement`, `people`, `catalog`, `service` |
+| `pasal_worker_relay` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `messaging`, `tenant` (`tenants` read), `access`, `identity` (`users` locale read), operational target schemas (`catalog`, `sales`, `service`, `kitchen`, `inventory`, `procurement`, `finance`, `people`, `intelligence`), `app_security` | `EXECUTE` on `app_security.safe_current_*`; zero sequence admin | Zero `USAGE` on `platform` (`SELECT` only via `platform.plans`/`plan_entitlements` if explicitly granted, or omit `platform` completely where unused; here `platform` `USAGE` granted strictly for `plans`/`plan_entitlements` read) |
+| `pasal_readonly_bi` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`; non-owner | `reporting` (approved non-PII `security_invoker = true` views only) + `app_security` | `EXECUTE` on `app_security.safe_current_tenant_uuid()` only | Zero `USAGE` on `identity`, `access`, `platform`, or base operational schemas |
 
-### 3.1 `PUBLIC`, Default Privileges & `SECURITY DEFINER` Hardening
+### 3.2 Complete Effective-Access Matrix (Table × Role)
 
-- **Lock Down `PUBLIC`:** `REVOKE ALL ON SCHEMA public FROM PUBLIC;` and `REVOKE ALL ON ALL TABLES, SEQUENCES, FUNCTIONS IN SCHEMA ... FROM PUBLIC;`.
-- **Default Privileges:** Under `pasal_migrator`, execute `ALTER DEFAULT PRIVILEGES FOR ROLE pasal_migrator REVOKE ALL ON TABLES/SEQUENCES/FUNCTIONS FROM PUBLIC;` so newly migrated objects never leak implicit access.
-- **Views (`security_invoker = true`):** Every view created for API or BI use must specify `WITH (security_invoker = true)` (PostgreSQL 15+) so RLS checks run with the caller's role (`pasal_app_runtime` or `pasal_readonly_bi`), never bypassing RLS as `pasal_migrator`. Materialized views shared across tenants must not be exposed directly to runtime roles.
-- **`SECURITY DEFINER` Functions:** Prohibited for general queries. Any strictly justified security-definer primitive (e.g., pre-tenant login subject lookup or inbound webhook tenant routing) must:
-  1. Be owned by a narrowly privileged non-superuser role (`pasal_secdef_owner`, **no** `BYPASSRLS`),
-  2. Set `SET search_path = pg_catalog, pg_temp` and schema-qualify all table references,
+| Class | Table / Subgroup | `pasal_migrator` (Owner, `FORCE RLS`) | `pasal_app_runtime` | `pasal_platform_runtime` | `pasal_worker_relay` | `pasal_readonly_bi` |
+|---|---|---|---|---|---|---|
+| **Class A** | `tenant.tenants` | DDL (`ALTER`/`POLICY`); Pattern D seed DML | `SELECT` non-secret cols (`id = ctx`) | `SELECT, INSERT, UPDATE` (`true`); `DELETE` denied | `SELECT` minimal ctx cols (`id = ctx`) | **DENIED** |
+| **Class B** | `platform.plans` | DDL; Pattern D `INSERT`/`UPDATE` seed | `SELECT` (`true`) | `SELECT, INSERT, UPDATE` (`true`) | `SELECT` (`true`) | **DENIED** |
+| **Class B** | `platform.plan_entitlements` | DDL; Pattern D seed DML | `SELECT` (`true`) | `SELECT, INSERT, UPDATE, DELETE` (`true`) | `SELECT` (`true`) | **DENIED** |
+| **Class B** | `platform.platform_users` | DDL only | **DENIED** | `SELECT, INSERT, UPDATE` (`true`) | **DENIED** | **DENIED** |
+| **Class B** | `platform.platform_audit_logs` | DDL only (`UPDATE`/`DELETE` locked) | **DENIED** | `SELECT, INSERT` only (**Append-only**) | **DENIED** | **DENIED** |
+| **Class B** | `platform.platform_ledger_entries` | DDL only | **DENIED** | `SELECT, INSERT`; `UPDATE` `DRAFT` only | **DENIED** | **DENIED** |
+| **Class B** | `platform.platform_ledger_lines` | DDL only | **DENIED** | `SELECT, INSERT`; `UPDATE` `DRAFT` only | **DENIED** | **DENIED** |
+| **Class B** | `access.permissions` | DDL; Pattern D `INSERT`/`UPDATE` seed | `SELECT` (`true`) | `SELECT` (`true`) | `SELECT` (`true`) | **DENIED** |
+| **Class B** | `identity.users` | DDL only | `SELECT` (actor or active-tenant member); `UPDATE` self `id` | `SELECT (id, primary_email, display_name, status)` | `SELECT (id, preferred_locale, status)` active-tenant members | **DENIED** |
+| **Class B** | `identity.auth_identities` | DDL only | `SELECT (id, user_id, provider)` / `INSERT` / `UPDATE` own `user_id` (+ `pasal_secdef_owner` lookup) | **DENIED** direct table access | **DENIED** | **DENIED** |
+| **Class B** | `identity.sessions` | DDL only | `SELECT, INSERT, UPDATE` own `user_id` + tenant/null ctx | `SELECT, INSERT, UPDATE` own `user_id` | **DENIED** | **DENIED** |
+| **Class B** | `intelligence.ai_evaluations` | DDL only | `SELECT, INSERT` (`tenant_id = ctx`) | `SELECT, INSERT` (`true`) | `INSERT` (`tenant_id = ctx`) | **DENIED** |
+| **Class C** | `platform.subscriptions` | DDL; Pattern A/B if ever backfilled | `SELECT` (`tenant_id = ctx`) | `SELECT, INSERT, UPDATE` (`true`) | **DENIED** (explicitly excluded) | **DENIED** |
+| **Class C** | `platform.usage_meters` | DDL; Pattern A/B if ever backfilled | `SELECT, INSERT, UPDATE` (`tenant_id = ctx`) | `SELECT, INSERT, UPDATE` (`true`) | **DENIED** (explicitly excluded) | **DENIED** |
+| **Class C** | `platform.saas_invoices` | DDL; Pattern A/B if ever backfilled | `SELECT` (`tenant_id = ctx`) | `SELECT, INSERT`; `UPDATE` pre-`ISSUED` (`true`) | **DENIED** (explicitly excluded) | **DENIED** |
+| **Class C** | `messaging.outbox_events` | DDL only | `SELECT, INSERT` (`tenant_id = ctx`) | `SELECT, INSERT` (`tenant_id IS NULL`) | `SELECT, UPDATE (status, attempts, next_retry_at)` dispatch | **DENIED** |
+| **Class C** | `messaging.inbox_messages` | DDL only | `SELECT, INSERT` (`tenant_id = ctx`) | `SELECT` (`true`) | `SELECT, INSERT` (`tenant_id = ctx` or `NULL` in global TX) | **DENIED** |
+| **Class C** | `messaging.notification_templates` | DDL; Pattern D `tenant_id IS NULL` defaults | `SELECT` (`NULL` or `ctx`); `INSERT, UPDATE, DELETE` (`tenant_id = ctx`) | `SELECT, INSERT, UPDATE, DELETE` (`tenant_id IS NULL`) | `SELECT` (`NULL` or `ctx`) | **DENIED** |
+| **Class D** | Operational Mutable Tables (incl. `devices`, `catalog.*`, `sales.orders`, `service.*`, `kitchen.*`, `inventory.items/batches/reservations/stocktakes/wastage`, `procurement.*`, `people.*`, `intelligence.*`) | DDL; Pattern A/B DML only | `SELECT, INSERT, UPDATE` (`DELETE` only on non-financial drafts/allocations where specified; `tenant_id = ctx`) | **DENIED** (audited break-glass workflow only) | `SELECT, INSERT, UPDATE` strictly inside per-event `withTenantContext` (`tenant_id = ctx`) | **DENIED** direct tables (`SELECT` via approved `reporting` views only) |
+| **Class D** | Immutable / Append-Only Business Tables (`access.audit_logs`, `inventory.movements`, `finance.journal_entries`, `finance.journal_lines`, `sales.invoices` & `sales.credit_notes` post-`ISSUED`) | DDL only (`UPDATE`/`DELETE` restricted by trigger) | `SELECT, INSERT` only (`UPDATE, DELETE` revoked + immutability triggers; controlled reversal/status fn only) | **DENIED** | `SELECT, INSERT` only where consumer contract invokes domain ledger/stock service (`tenant_id = ctx`) | `SELECT` on non-PII `reporting` financial/sales views only (`security_invoker = true`) |
+| **Views** | `reporting.*` (`WITH (security_invoker = true)`) | Owner DDL | `SELECT` optional (`tenant_id = ctx`) | **DENIED** | **DENIED** | `SELECT` (`tenant_id = ctx` enforced on caller!) |
+
+### 3.3 `PUBLIC`, Views & `SECURITY DEFINER` Hardening
+
+- **Lock Down `PUBLIC`:** `REVOKE ALL ON SCHEMA public FROM PUBLIC;`, `REVOKE ALL ON ALL TABLES, SEQUENCES, FUNCTIONS IN SCHEMA ... FROM PUBLIC;`, and `ALTER DEFAULT PRIVILEGES FOR ROLE pasal_migrator REVOKE ALL ON TABLES, SEQUENCES, FUNCTIONS FROM PUBLIC;`.
+- **Views (`security_invoker = true`):** All API/BI views must specify `WITH (security_invoker = true)` (PostgreSQL 15+) so RLS runs as the caller (`pasal_app_runtime` or `pasal_readonly_bi`), never as `pasal_migrator`. Shared cross-tenant materialized views are prohibited from runtime/BI role access.
+- **`SECURITY DEFINER` Functions:** Prohibited for general queries. Narrow pre-tenant auth or webhook tenant-lookup primitives must:
+  1. Be owned by dedicated non-superuser, non-bypass role `pasal_secdef_owner` (`NOLOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`) holding `SELECT` only on the specific lookup column(s),
+  2. Pin `SET search_path = pg_catalog, pg_temp` with schema-qualified SQL,
   3. `REVOKE ALL ON FUNCTION ... FROM PUBLIC` and `GRANT EXECUTE` solely to the single authorized runtime role,
-  4. Validate all inputs strictly and enforce tenant context where applicable without dynamic SQL.
+  4. Never execute dynamic SQL or return unconstrained rowsets.
 
 ---
 
@@ -132,13 +276,12 @@ CREATE POLICY subscriptions_platform_permissive ON platform.subscriptions
 
 `SET LOCAL app.current_tenant_id = '<uuid>'` is **NOT** authentication and **NOT** authorization.
 
-> **GUC Security Reality:** Any database session that can execute arbitrary SQL as `pasal_app_runtime` could issue `SET LOCAL app.current_tenant_id = '<another_tenant>'`. A custom PostgreSQL GUC is not cryptographically protected against an arbitrary-SQL client.
+> **GUC Security Reality:** Any session permitted to execute arbitrary SQL as `pasal_app_runtime` could issue `SET LOCAL app.current_tenant_id = '<another_tenant>'`. PostgreSQL GUCs are not cryptographic capability tokens.
 
-Therefore, the trust boundary holds **only** because all 7 invariants operate together:
-1. **No Arbitrary Client SQL:** Neither users, web/Android clients, BI tools, nor `IntelligenceOS`/LLMs can execute free-form SQL against `pasal_app_runtime`. All queries are static parameterized queries inside backend domain modules.
-2. **Trusted 7-Step Flow Before `SET LOCAL`:**
-   - Authenticate user/device (`IdentityOS`) → Verify active membership (`AccessOS`) → Verify tenant `ACTIVE` (`TenantOS`) → Verify branch scope (`AccessOS`) → Verify RBAC permissions & maker/checker (`AccessOS`) → Verify plan entitlements (`SubscriptionOS`) → Only then call `db.withTenantContext(tenantId, actorId, fn)` which runs `BEGIN; SET LOCAL app.current_tenant_id = ...; ... COMMIT;`.
-3. **Connection Pool Safety:** Because `SET LOCAL` binds exclusively to the active transaction and resets automatically on `COMMIT` or `ROLLBACK`, PgBouncer transaction pooling cannot leak tenant context across requests. Any query attempted without an active `withTenantContext` transaction fails closed (`safe_current_tenant_uuid()` returns `NULL` → 0 rows / RLS write rejection).
+Therefore, isolation holds **only** because all 7 invariants operate together:
+1. **No Arbitrary Client SQL:** Users, Android/Web clients, BI tools, and LLMs can never run arbitrary SQL against `pasal_app_runtime`.
+2. **Trusted 7-Step Flow Before `SET LOCAL`:** Authenticate (`IdentityOS`) → Verify membership (`AccessOS`) → Verify tenant `ACTIVE` (`TenantOS`) → Verify branch scope (`AccessOS`) → Verify RBAC/maker-checker (`AccessOS`) → Verify entitlements (`SubscriptionOS`) → Only then run `db.withTenantContext(tenantId, actorId, fn)` (`BEGIN; SET LOCAL ...; ... COMMIT;`).
+3. **Transaction Pooling Safety:** `SET LOCAL` resets automatically on `COMMIT`/`ROLLBACK` under PgBouncer transaction pooling. Missing or malformed context evaluates `safe_current_tenant_uuid()` to `NULL`, failing closed.
 
 ```mermaid
 sequenceDiagram
@@ -162,7 +305,7 @@ sequenceDiagram
 
 ## 5. Background Workers & Platform Support Access
 
-- **Background Workers (`pasal_worker_relay`):** Polls minimal dispatch envelopes from `messaging.outbox_events` (`FOR UPDATE SKIP LOCKED`), closes the relay transaction, and opens a fresh per-event transaction via `withTenantContext(event.tenantId, 'system:worker', ...)` before invoking any tenant domain handler. A single DB transaction never spans two tenants.
-- **Platform Support Break-Glass:** `pasal_platform_runtime` cannot browse tenant sales, finance, or inventory tables. Exceptional customer-support inspection requires an explicit, time-bounded, ticket-referenced break-glass workflow logged immutably to both `platform.platform_audit_logs` and `access.audit_logs`.
+- **Background Workers (`pasal_worker_relay`):** Polls minimal dispatch envelopes from `messaging.outbox_events` (`FOR UPDATE SKIP LOCKED`), closes the relay transaction, and opens a fresh per-event transaction via `withTenantContext(event.tenantId, ...)` before executing consumer handlers or writing `messaging.inbox_messages`. A single DB transaction never spans two tenants.
+- **Platform Support Break-Glass:** `pasal_platform_runtime` has zero access to Class D tenant operational tables (`sales.*`, `finance.*`, `inventory.*`). Any exceptional support inspection requires a time-bounded, ticket-referenced break-glass workflow audited immutably to `platform.platform_audit_logs` and `access.audit_logs`.
 
-See [Security Review](./security-review.md) for the complete 18-case positive and negative RLS verification matrix.
+See [Security Review](./security-review.md) for the complete 30-case positive and negative RLS and migration verification matrix.

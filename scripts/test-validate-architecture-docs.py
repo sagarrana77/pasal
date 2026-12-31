@@ -156,6 +156,65 @@ class ArchitectureValidatorTests(unittest.TestCase):
             errors, _, _ = validator.validate_docs(docs_dir, tmp)
             self.assertTrue(any("potential secret pattern matched" in e for e in errors), errors)
 
+    def test_catches_prohibited_row_security_bypass_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            mp = os.path.join(docs_dir, "migration-plan.md")
+            with open(mp, "a", encoding="utf-8") as f:
+                f.write("\nBackfill uses row_security = off to bypass RLS safely.\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("prohibited row_security RLS bypass claim" in e for e in errors), errors)
+
+    def test_catches_missing_class_b_per_table_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace("`intelligence.ai_evaluations`", "`intelligence.removed_eval`")
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("missing individual Class B table specification 'intelligence.ai_evaluations'" in e for e in errors), errors)
+
+    def test_catches_restrictive_role_without_permissive_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace(
+                    "AS RESTRICTIVE FOR ALL TO pasal_app_runtime",
+                    "AS RESTRICTIVE FOR ALL TO pasal_app_runtime, pasal_worker_relay",
+                )
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(
+                any("SQL RESTRICTIVE policy on 'platform.subscriptions' targets 'pasal_worker_relay' without matching PERMISSIVE policy" in e for e in errors),
+                errors,
+            )
+
+    def test_catches_pattern_c_not_marked_deferred(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            mp = os.path.join(docs_dir, "migration-plan.md")
+            with open(mp, encoding="utf-8") as f:
+                txt = f.read().replace("**DEFERRED (Not Ready for Wave 0C)**", "**READY FOR WAVE 0C**")
+            with open(mp, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("Pattern C maintenance identity must be explicitly marked DEFERRED" in e for e in errors), errors)
+
+    def test_catches_missing_security_verification_case_30(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            sr = os.path.join(docs_dir, "security-review.md")
+            with open(sr, encoding="utf-8") as f:
+                txt = f.read().replace("| **30** |", "| **99** |")
+            with open(sr, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("missing RLS/migration verification case #30" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

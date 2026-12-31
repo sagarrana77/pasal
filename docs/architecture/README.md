@@ -1,9 +1,9 @@
-# Pasal Architecture Documentation (Wave 0A + Wave 0B + Wave 0B.1)
+# Pasal Architecture Documentation (Wave 0A – Wave 0B.2)
 
 **Product:** Pasal — Intelligent Business Operating System  
 **Tagline:** Run smarter. Serve better. Grow together.  
 **Initial Market:** Restaurants in Nepal (with modular extensibility for future business verticals)  
-**Phase:** Wave 0B.1 — Architecture Closure and Owner Decision Gate (Documentation-Only)
+**Phase:** Wave 0B.2 — Security Policy and Migrator Consistency Closure (Documentation-Only)
 
 ---
 
@@ -11,7 +11,7 @@
 
 This directory establishes the authoritative architecture, domain boundaries, database design, security model, double-entry accounting foundation, offline-first Android synchronization, AI governance, verification strategy, and operational plan for **Pasal**.
 
-Wave 0A, Wave 0B, and Wave 0B.1 are strictly **documentation and architecture governance phases**. No application implementation, database migrations, cloud infrastructure provisioning, or production credential configuration are authorized.
+Wave 0A through Wave 0B.2 are strictly **documentation and architecture governance phases**. No application implementation, database migrations, cloud infrastructure provisioning, or production credential configuration are authorized.
 
 ---
 
@@ -39,9 +39,9 @@ All architecture documents strictly separate **Owner-Approved Decisions** from *
 ### Data, Tenancy & Security
 7. [Database Design](./database-design.md) — Logical PostgreSQL schema catalogue across 14 schemas, data types, keys, concurrency, and retention.
 8. [Initial ERD](./initial-erd.md) — Logical entity-relationship diagrams across core domains and explicit logical-vs-physical limitations.
-9. [Tenant Isolation](./tenant-isolation.md) — Shared PostgreSQL multi-tenancy, permissive + restrictive RLS/`FORCE ROW LEVEL SECURITY`, non-owner runtime roles, transaction-local context, and worker isolation.
+9. [Tenant Isolation](./tenant-isolation.md) — Shared PostgreSQL multi-tenancy, Class A–D effective RLS policies (all 11 Class B and 6 Class C tables audited individually), canonical 5-role effective-access matrix, `NOINHERIT`/`PUBLIC`/`security_invoker` hardening, and GUC trust boundaries.
 10. [Access Control](./access-control.md) — End-to-end authorization pipeline (`identity → membership → tenant → branch → permissions → entitlements → business action`), RBAC, maker/checker, and Firebase Auth boundary.
-11. [Security Review](./security-review.md) — Release-blocking Wave 0B RLS, role-grant, view/`SECURITY DEFINER`, connection-pool, and multi-tenant isolation audit.
+11. [Security Review](./security-review.md) — Release-blocking Wave 0B.2 security closure log, 5-role effective summary, and 30-case positive/negative RLS & migration verification matrix.
 12. [Threat Model](./threat-model.md) — STRIDE-aligned threat analysis with impact, likelihood, mitigation, detection, and verification methods.
 
 ### Core Subsystems
@@ -55,12 +55,13 @@ All architecture documents strictly separate **Owner-Approved Decisions** from *
 
 ### Verification, Migration, Operations & Governance
 20. [Testing Strategy](./testing-strategy.md) — Layered verification pyramid, 20 mandatory invariant test scenarios, risk-based release gates, and static validator scope/limitations.
-21. [Migration Plan](./migration-plan.md) — Ordered Wave 0C+ schema migration roadmap, `pasal_migrator` patterns under `FORCE ROW LEVEL SECURITY`, rollback vs. forward-fix policy, and 8 migration tests.
+21. [Migration Plan](./migration-plan.md) — Ordered Wave 0C+ schema migration roadmap, PostgreSQL `row_security` & `FORCE ROW LEVEL SECURITY` semantics, Patterns A–D (`Pattern C` deferred), preflight/postflight `pg_policies` checks, rollback policy, and 8 migration tests.
 22. [Deployment Environments](./deployment-environments.md) — Hybrid hosting model, environment separation (local through production), credential isolation, and CI/CD boundaries.
 23. [Observability and Recovery](./observability-and-recovery.md) — Structured telemetry, audit trails, SLOs, backup/restore verification, and disaster recovery runbooks.
 24. [Open Decisions](./open-decisions.md) — Consolidated register of proposed ADRs, Nepal statutory/accounting review items, and deferred technical choices.
 25. [Wave 0B Acceptance Report](./wave-0b-acceptance-report.md) — Independent Wave 0B architecture review, findings/repairs log, validation evidence, and acceptance recommendation.
-26. [Wave 0B.1 Acceptance Report](./wave-0b1-acceptance-report.md) — Wave 0B.1 architecture closure report covering Class A–D RLS, 5-role grants, `FORCE RLS` migrator strategy, 16-field numeric reconciliation, validator tests, and owner decision gate.
+26. [Wave 0B.1 Acceptance Report](./wave-0b1-acceptance-report.md) — Wave 0B.1 architecture closure report covering Class A–D RLS, 16-field numeric reconciliation, validator tests, and owner decision gate.
+27. [Wave 0B.2 Acceptance Report](./wave-0b2-acceptance-report.md) — Wave 0B.2 security policy and migrator consistency closure correcting `row_security` semantics, Patterns A–D (`Pattern C` deferred), Class B per-table & Class C worker policies, 5-role access matrix, and 30-case verification matrix.
 
 ### Architecture Decision Records (ADRs)
 - [ADR Index](./adrs/README.md)
