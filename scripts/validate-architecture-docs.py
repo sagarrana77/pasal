@@ -284,30 +284,167 @@ def _check_sql_rls_composition(ti_txt: str, errors: list[str]) -> None:
                 )
 
 
-def _check_outbox_doc_claims(ti_txt: str, sr_txt: str, rep_txt: str, errors: list[str]) -> None:
-    """Reject inaccurate claims that outbox_events pairs a worker RESTRICTIVE policy and enforce TX-boundary docs."""
-    outbox_group_claim = re.compile(
-        r"outbox_events[`'\"]?,\s*[`'\"]?(?:messaging\.)?inbox_messages[^\n]{0,140}\bpaired\s+`?PERMISSIVE`?\s+(?:and|\+)\s+`?RESTRICTIVE`?",
+_OUTBOX_TABLE_REF = re.compile(r"\b(?:messaging\.)?outbox_events\b|\boutbox\b", re.I)
+
+_OUTBOX_POLICY_CLAIM_PATTERNS = [
+    re.compile(
+        r"\bpaired\b[^.;|]{0,60}\b(?:PERMISSIVE\s*(?:and|\+|&|/|with)\s*RESTRICTIVE|"
+        r"RESTRICTIVE\s*(?:and|\+|&|/|with)\s*PERMISSIVE|polic(?:y|ies))\b",
         re.I,
-    )
-    outbox_direct_claim = re.compile(
-        r"outbox_events[^.\n;]{0,120}\bpaired\s+`?PERMISSIVE`?\s+(?:and|\+)\s+`?RESTRICTIVE`?[^.\n;]{0,80}\b(?:worker|pasal_worker_relay)\b",
+    ),
+    re.compile(
+        r"\b(?:PERMISSIVE\s*(?:and|\+|&|/)\s*RESTRICTIVE|RESTRICTIVE\s*(?:and|\+|&|/)\s*PERMISSIVE)"
+        r"\s+(?:paired\s+|worker[- ]specific\s+|worker\s+|pasal_worker_relay\s+)?polic(?:y|ies)\b",
         re.I,
-    )
-    claim_neg_guard = re.compile(
-        r"\b(?:without|no\s+worker|omits?|inaccurately|falsely|previously|never|not|correction|defect)\b",
+    ),
+    re.compile(
+        r"\bpair(?:s|ed|ing)?\s+(?:both\s+)?(?:worker[- ]specific\s+|worker\s+)?"
+        r"(?:PERMISSIVE\s*(?:and|\+|&|/)\s*RESTRICTIVE|RESTRICTIVE\s*(?:and|\+|&|/)\s*PERMISSIVE|worker\s+polic(?:y|ies))\b",
         re.I,
-    )
-    for fname, content in [
-        ("tenant-isolation.md", ti_txt),
-        ("security-review.md", sr_txt),
-        ("wave-0b2-acceptance-report.md", rep_txt),
-    ]:
+    ),
+    re.compile(r"\b(?:both|dual|paired)\s+worker\s+polic(?:y|ies)\b", re.I),
+    re.compile(r"\bpaired\s+(?:with\s+)?(?:a\s+|an\s+)?(?:worker[- ]specific\s+|worker\s+)?RESTRICTIVE\b", re.I),
+    re.compile(
+        r"\b(?:uses?|has|have|had|with|enforces?|retains?|applies?|defines?|requires?|maintains?)\s+"
+        r"(?:both\s+)?(?:PERMISSIVE\s*(?:and|\+|&|/)\s*RESTRICTIVE|RESTRICTIVE\s*(?:and|\+|&|/)\s*PERMISSIVE)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:is|are|was|were)\s+paired\s+(?:PERMISSIVE\s*(?:and|\+|&|/)\s*RESTRICTIVE|"
+        r"RESTRICTIVE\s*(?:and|\+|&|/)\s*PERMISSIVE|worker\s+polic(?:y|ies))\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:worker[- ]specific|worker|pasal_worker_relay)\s+RESTRICTIVE\s+polic(?:y|ies)\b", re.I),
+    re.compile(
+        r"\bRESTRICTIVE\s+(?:worker[- ]specific\s+|worker\s+)?polic(?:y|ies)\s+(?:on|for|to)\s+"
+        r"(?:pasal_worker_relay|workers?|outbox(?:_events)?)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:pasal_worker_relay|worker)\b[^.;|]{0,50}\b(?:has|have|had|uses?|used|with|enforces?|applies?|carries?|gets?|receives?)\s+"
+        r"(?:a\s+|an\s+|paired\s+|both\s+PERMISSIVE\s*(?:and|\+|&|/)\s*)?RESTRICTIVE\b",
+        re.I,
+    ),
+]
+
+_OUTBOX_LOCAL_NEGATIONS = [
+    re.compile(r"\bno\s+(?:worker[- ]specific\s+|worker\s+)?(?:paired\s+)?(?:PERMISSIVE\s*(?:and|\+|&|/)\s*)?RESTRICTIVE\b", re.I),
+    re.compile(r"\bwithout\s+(?:a\s+|any\s+)?(?:worker[- ]specific\s+|worker\s+)?(?:paired\s+)?(?:PERMISSIVE\s*(?:and|\+|&|/)\s*)?RESTRICTIVE\b", re.I),
+    re.compile(r"\bwithout\s+(?:a\s+|any\s+)?paired\s+(?:worker[- ]specific\s+|worker\s+)?polic", re.I),
+    re.compile(r"\bno\s+paired\s+(?:worker[- ]specific\s+|worker\s+|PERMISSIVE\s*(?:and|\+|&|/)\s*RESTRICTIVE\s+)?polic", re.I),
+    re.compile(
+        r"\b(?:omits?|omitted|lacks?|lacked|excludes?|excluded|removes?|removed|avoids?|avoided)\s+"
+        r"(?:a\s+|any\s+|the\s+)?(?:worker[- ]specific\s+|worker\s+)?(?:paired\s+)?(?:PERMISSIVE\s*(?:and|\+|&|/)\s*)?RESTRICTIVE\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:does|do|did|is|are|was|were|must|should|can)\s*(?:not|n't)\s+"
+        r"(?:have|use|pair|enforce|apply|require|include|carry|define|hold|add|maintain|retain)\s+"
+        r"(?:a\s+|any\s+|the\s+|such\s+)?(?:worker[- ]specific\s+|worker\s+|paired\s+|both\s+)?"
+        r"(?:(?:PERMISSIVE\s*(?:and|\+|&|/)\s*)?RESTRICTIVE|paired|worker\s+polic)",
+        re.I,
+    ),
+    re.compile(r"\b(?:is|are|was|were)\s+not\s+paired\b", re.I),
+    re.compile(r"\bnot\s+paired\s+(?:PERMISSIVE|with|for|on)\b", re.I),
+    re.compile(
+        r"\b(?:never|prohibit(?:s|ed)?|forbid(?:s|den)?)\s+(?:using|having|adding|applying|pairing)?\s*"
+        r"(?:a\s+|any\s+)?(?:worker[- ]specific\s+|worker\s+)?(?:paired\s+)?(?:(?:PERMISSIVE\s*(?:and|\+|&|/)\s*)?RESTRICTIVE|paired)\b",
+        re.I,
+    ),
+    re.compile(r"\bnot\s+(?:on|for|to)\s+(?:messaging\.)?outbox(?:_events)?\b", re.I),
+]
+
+_OUTBOX_HISTORICAL_ERROR_ATTR = [
+    re.compile(
+        r"\b(?:inaccurately|falsely|erroneously|wrongly|mistakenly|incorrectly)\s+"
+        r"(?:claimed|stated|asserted|grouped|described|documented|assumed|reported|treated)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:inaccurate|false|erroneous|mistaken|incorrect|disproven|rejected|invalid|prohibited)\s+"
+        r"(?:claim|assertion|statement|assumption|grouping)\b",
+        re.I,
+    ),
+    re.compile(r",\s*which\s+(?:was|is)\s+(?:inaccurate|false|erroneous|incorrect|wrong|mistaken)\b", re.I),
+    re.compile(
+        r"^\s*(?:[-*]\s*)?(?:inaccuracy\s+corrected|defect\s+(?:identified|corrected)|corrected\s+(?:inaccuracy|defect|false\s+claim))"
+        r"\s*:\s*.*?\bpreviously\s+(?:grouped|claimed|stated|asserted|described|documented|assumed)\b",
+        re.I,
+    ),
+]
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\||"
+    r"(?<!e\.g)(?<!i\.e)(?<!\bvs)(?<!\betc)\.(?=\s|$)|"
+    r"[;!?]|"
+    r",?\s+(?=(?:whereas|while|although|though|however|unlike|instead\s+of|rather\s+than|except(?:\s+that)?)\b)|"
+    r",\s+(?=(?:but|yet|not\s+(?:on|for|to)\b))|"
+    r"\s+\bvs\.?\s+|"
+    r",\s+(?:and\s+)?(?=(?:(?:messaging|platform)\.[a-z_]+|outbox_events|inbox_messages|notification_templates|"
+    r"pasal_worker_relay|pasal_app_runtime|pasal_platform_runtime|pasal_readonly_bi|the\s+outbox)\b"
+    r"[^,.;]*?\b(?:is|are|was|were|has|have|had|uses?|used|pairs?|omits?|lacks?|does|do|did|enforces?|retains?|applies?|polls?|cannot|must)\b)",
+    re.I,
+)
+
+_PAREN_INDEP_CLAUSE_RE = re.compile(
+    r"\(([^()]*?\b(?:is|are|was|were|has|have|had|does|do|did|updated|remained|omits?|omitted|lacks?)\b[^()]*)\)",
+    re.I,
+)
+
+
+def _split_outbox_clauses(line: str) -> list[str]:
+    """Normalize inline formatting and segment a markdown line into independent clauses."""
+    cleaned = line.replace("`", "").replace("**", "").replace("__", "")
+    cleaned = re.sub(r"(?<!\w)\*|\*(?!\w)", "", cleaned)
+
+    extracted: list[str] = []
+
+    def _collect_paren(m: re.Match) -> str:
+        extracted.append(m.group(1))
+        return " "
+
+    host = _PAREN_INDEP_CLAUSE_RE.sub(_collect_paren, cleaned)
+    raw_segments = [host] + extracted
+    clauses: list[str] = []
+    for seg in raw_segments:
+        for part in _CLAUSE_SPLIT_RE.split(seg):
+            part_s = part.strip()
+            if part_s:
+                clauses.append(part_s)
+    return clauses
+
+
+def _clause_is_affirmative_outbox_claim(clause: str) -> bool:
+    """Return True if a single clause affirmatively asserts paired or worker-RESTRICTIVE policies on outbox_events."""
+    if not _OUTBOX_TABLE_REF.search(clause):
+        return False
+    if not any(p.search(clause) for p in _OUTBOX_POLICY_CLAIM_PATTERNS):
+        return False
+    if any(n.search(clause) for n in _OUTBOX_LOCAL_NEGATIONS):
+        return False
+    if any(h.search(clause) for h in _OUTBOX_HISTORICAL_ERROR_ATTR):
+        return False
+    return True
+
+
+def _check_outbox_doc_claims(ti_txt: str, doc_items: list[tuple[str, str]], errors: list[str]) -> None:
+    """Reject affirmative claims that outbox_events uses paired/worker-RESTRICTIVE policies and enforce TX-boundary docs."""
+    for fname, content in doc_items:
         if not content:
             continue
+        in_fence = False
         for ln_no, line in enumerate(content.splitlines(), 1):
-            if (outbox_group_claim.search(line) or outbox_direct_claim.search(line)) and not claim_neg_guard.search(line):
-                errors.append(f"{fname}:{ln_no}: inaccurate claim that messaging.outbox_events uses paired worker PERMISSIVE+RESTRICTIVE policies")
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for clause in _split_outbox_clauses(line):
+                if _clause_is_affirmative_outbox_claim(clause):
+                    errors.append(
+                        f"{fname}:{ln_no}: inaccurate affirmative claim that messaging.outbox_events uses paired or worker-RESTRICTIVE policies"
+                    )
+                    break
 
     if ti_txt:
         if "withTenantContext" not in ti_txt or "close" not in ti_txt.lower():
@@ -562,18 +699,16 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
             errors.append("migration-plan.md: missing Pattern B failure rollback behavior")
 
     # Consistency between migration-plan.md and acceptance reports
-    rep_b2_txt = ""
     for rep_name in ["wave-0b1-acceptance-report.md", "wave-0b2-acceptance-report.md"]:
         rep_path = os.path.join(docs_dir, rep_name)
         if os.path.exists(rep_path):
             with open(rep_path, encoding="utf-8") as f:
                 rep_txt = f.read()
-            if rep_name == "wave-0b2-acceptance-report.md":
-                rep_b2_txt = rep_txt
             if "Pattern C" in rep_txt and "deferred" not in rep_txt.lower():
                 errors.append(f"{rep_name}: must preserve Pattern C deferred status")
 
-    _check_outbox_doc_claims(ti_txt, sr_txt, rep_b2_txt, errors)
+    doc_items = [(os.path.relpath(p, rel_base), file_texts[p]) for p in md_files]
+    _check_outbox_doc_claims(ti_txt, doc_items, errors)
 
     # 6. Numeric precision dimensions & unresolved rounding policy checks
     ai_txt = _read_required_file(os.path.join(docs_dir, "accounting-invariants.md"), errors, rel_base)
