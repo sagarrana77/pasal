@@ -101,3 +101,11 @@ All `4xx`/`5xx` errors return `application/problem+json`-aligned structured enve
 - Older Android POS/Waiter APKs in active restaurant shifts must never fail silently when the backend deploys additive fields.
 - Clients ignore unknown JSON properties (`ignoreUnknownKeys = true` in `kotlinx.serialization`) and handle unrecognized enum values gracefully.
 - If a critical security or accounting invariant requires an older Android version to upgrade, the server returns `426 Upgrade Required` (`CLIENT_VERSION_UNSUPPORTED`) with a clear localized prompt rather than allowing corrupted writes.
+
+---
+
+## 8. Admin Control Surfaces, Localization & Payment Settlement Boundary
+
+- **No Hardcoded Client Feature Flags or Tax/Policy Rules:** Operational rules (tax rates, rounding policy once approved under `OD-FIN-07`, service charge enablement, discount thresholds, offline AuthZ TTL `OD-TEC-05`, guest ordering permissions, ChefAI toggles) are managed exclusively via audited `TenantOS` (`/api/v1/business/settings`) and `PlatformOS` (`/api/v1/platform/...`) admin APIs backed by `tenant.business_settings` and `access.audit_logs`.
+- **Payment Evidence vs. Verified Settlement:** Customer WhatsApp confirmations, uploaded transfer screenshots, or unverified client payment intents (`PROVISIONAL_OFFLINE` / WhatsApp link share) represent **payment evidence only**. External digital payments (`QR_WALLET`, `CARD`, `BANK_TRANSFER`) reach `SETTLED` and trigger authoritative `FinanceOS` ledger posting strictly through verified server-side PSP webhooks (`/api/v1/webhooks/{provider}/{tenantId}`) or an RBAC-protected, audit-logged manual bank reconciliation flow.
+- **Bilingual Accessibility & Currency Formatting:** All API user-facing errors and printed/receipt DTOs respect `Accept-Language: en | ne` with UTF-8 Devanagari text and currency minor-unit precision governed by ISO-4217 currency metadata.

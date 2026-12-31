@@ -40,11 +40,47 @@ Dependencies strictly dictate migration order so foreign keys, RLS policies, and
 
 ---
 
-## 3. Rollback vs. Forward-Fix Policy
+## 3. Migrator Behavior Under `FORCE ROW LEVEL SECURITY`
+
+Per [Tenant Isolation](./tenant-isolation.md), `pasal_migrator` owns all tables and does **not** hold `SUPERUSER` or `BYPASSRLS`. Because `FORCE ROW LEVEL SECURITY` applies RLS policies **even to the table owner**, `pasal_migrator` must strictly separate **DDL** from **DML data migrations**:
+
+- **DDL Operations (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`, `CREATE POLICY`):** Executed directly by `pasal_migrator` as table owner; RLS does not restrict schema DDL.
+- **DML Data Migrations & Historical Backfills:** Under `FORCE ROW LEVEL SECURITY`, uncontextualized `UPDATE`/`INSERT` by `pasal_migrator` on Class C/D tenant tables fails `WITH CHECK` or matches 0 rows. `pasal_migrator` must never be granted `BYPASSRLS` as a shortcut.
+
+### 3.1 Approved Least-Privilege Data-Migration Patterns
+
+| Strategy | Scope & Use Case | Execution, Locking & Audit Controls | Cleanup & Failure Behavior |
+|---|---|---|---|
+| **1. Tenant-by-Tenant Backfill (Default)** | Backfilling nullable/new columns on Class C/D tenant tables | Executed via controlled migration runner iterating active `tenant_id` list in small batches, opening one transaction per tenant with `SET LOCAL app.current_tenant_id = '<uuid>'`, bounded `lock_timeout = '3s'`, and migration audit log entry | Each tenant batch commits independently or rolls back cleanly; idempotent predicate (`WHERE new_col IS NULL`) allows safe resume |
+| **2. Narrow Temporary Migration Policy (Controlled Window)** | Set-based multi-tenant structural backfill where per-tenant loop is impractical | Inside **one** migration transaction (or strictly bounded pre/post window): `CREATE POLICY tmp_mig_backfill ON ... FOR UPDATE TO pasal_migrator_backfill USING (...) WITH CHECK (...)`, run backfill, immediately `DROP POLICY tmp_mig_backfill` before commit | **Preflight:** assert `tmp_mig_*` does not exist; **Postflight:** assert `pg_policies` contains zero `tmp_mig_*` policies; TX rollback drops temporary policy automatically if backfill fails |
+| **3. Separately Controlled Maintenance Identity (`NO BYPASSRLS`)** | Large offline/maintenance operations | Dedicated non-runtime role granted strictly to specific migration run via explicit temporary policy (never `BYPASSRLS`, never left active post-window) | Explicit role revocation + postflight `pg_roles`/`pg_policies` verification; use remains an unresolved Wave 0C ops decision if needed beyond Pattern 1/2 |
+| **4. Global-Table Migration Procedure** | Class A (`tenant.tenants`) & Class B (`platform.plans`, `access.permissions`) | Executed directly against global tables under explicit platform/global migration policy scoped to `pasal_migrator` (`platform_audit_logs` remains append-only; seed updates use idempotent `ON CONFLICT` on reference catalogs) | Wrapped in single transaction with `lock_timeout` + pre-migration snapshot |
+
+### 3.2 Concurrency, Preflight & Postflight Gates
+- **Concurrent Migration Prevention:** Migration runner acquires a PostgreSQL transaction/session advisory lock (`pg_advisory_lock(<pasal_mig_lock_id>)`) at startup so two CI runners can never execute migrations concurrently.
+- **Preflight Checks:** Confirm role is `pasal_migrator`, verify `rolbypassrls = false` and `rolsuper = false`, check `lock_timeout`, and verify zero leftover `tmp_mig_*` policies.
+- **Postflight Checks:** Assert every Class A–D table in tenant/platform schemas has `relrowsecurity = true` and `relforcerowsecurity = true`, verify zero leftover `tmp_mig_*` policies, and verify `PUBLIC` holds zero unexpected table/function grants.
+
+---
+
+## 4. Rollback vs. Forward-Fix Policy
 
 - **Pre-Production (Local / Dev / Integration):** Down-migrations (`*.down.sql`) may be tested during PR CI verification on ephemeral databases to confirm clean teardown.
-- **Staging & Production:** **Forward-fix only** for applied schema migrations. Rolling back DDL in production risks irreversible data loss (dropping columns/tables containing live restaurant transactions).
-- **Pre-Migration Safety Gate:**
-  1. CI runs `lock_timeout = '3s'` and `statement_timeout = '30s'` checks to catch table-locking `ALTER TABLE` hazards.
-  2. Automated pre-deploy PostgreSQL snapshot/checkpoint precedes production migrations.
-  3. If a bad deployment occurs, application code rolls back to the previous expand-compatible release while a forward SQL migration repairs any schema defect.
+- **Staging & Production:** **Forward-fix only** for applied schema migrations. Rolling back DDL in production risks irreversible data loss.
+- **Pre-Migration Safety Gate:** CI checks `lock_timeout = '3s'` and `statement_timeout = '30s'`, automated PostgreSQL snapshot precedes production migrations, and bad app deploys roll back to the previous expand-compatible release while forward SQL repairs schema defects.
+
+---
+
+## 5. Mandatory Migration Verification Test Cases (Wave 0C+ Gate)
+
+> **Wave 0B.1 Boundary:** No database or SQL migration was executed in this wave. All 8 cases below are required Wave 0C+ CI gates:
+
+1. **DDL under `pasal_migrator`:** Verify schema/table/index/policy creation succeeds without `SUPERUSER` or `BYPASSRLS`.
+2. **Tenant-scoped backfill:** Verify Pattern 1 updates rows only for the active `SET LOCAL app.current_tenant_id` tenant and leaves sibling tenants untouched.
+3. **Global-table migration:** Verify seeding/updating `access.permissions` and `platform.plans` works without weakening Class D tenant RLS.
+4. **Missing tenant context:** Verify `pasal_migrator` running uncontextualized DML on a `FORCE RLS` Class D table fails closed (`0` rows / RLS violation).
+5. **Cross-tenant backfill attempt:** Verify backfill with `T1` context attempting to link/update `T2` fails RLS `WITH CHECK` and composite FKs.
+6. **Failed migration rollback:** Verify simulated error mid-backfill leaves zero partial mutations and zero lingering temporary policies.
+7. **Temporary policy cleanup:** Verify postflight assertion fails CI if any `tmp_mig_*` policy remains in `pg_policies`.
+8. **Concurrent migration prevention:** Verify two simultaneous migration processes serialize cleanly via advisory lock without duplicate execution.
+

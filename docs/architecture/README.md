@@ -1,9 +1,9 @@
-# Pasal Architecture Documentation (Wave 0A + Wave 0B)
+# Pasal Architecture Documentation (Wave 0A + Wave 0B + Wave 0B.1)
 
 **Product:** Pasal — Intelligent Business Operating System  
 **Tagline:** Run smarter. Serve better. Grow together.  
 **Initial Market:** Restaurants in Nepal (with modular extensibility for future business verticals)  
-**Phase:** Wave 0B — Architecture Acceptance, Security Review & Repository Establishment (Documentation-Only)
+**Phase:** Wave 0B.1 — Architecture Closure and Owner Decision Gate (Documentation-Only)
 
 ---
 
@@ -11,7 +11,7 @@
 
 This directory establishes the authoritative architecture, domain boundaries, database design, security model, double-entry accounting foundation, offline-first Android synchronization, AI governance, verification strategy, and operational plan for **Pasal**.
 
-Wave 0A and Wave 0B are strictly **documentation and architecture governance phases**. No application implementation, database migrations, cloud infrastructure provisioning, or production credential configuration are authorized.
+Wave 0A, Wave 0B, and Wave 0B.1 are strictly **documentation and architecture governance phases**. No application implementation, database migrations, cloud infrastructure provisioning, or production credential configuration are authorized.
 
 ---
 
@@ -48,18 +48,19 @@ All architecture documents strictly separate **Owner-Approved Decisions** from *
 13. [Offline Synchronization](./offline-sync.md) — Android Room + WorkManager offline-first architecture, 5-stage payment lifecycle, device revocation, conflict rules, and unresolved TTL governance.
 14. [Offline Operation Matrix](./offline-operation-matrix.md) — Explicit matrix of offline-allowed, provisional, and strictly online-only operations across all Android apps.
 15. [Accounting Architecture](./accounting-architecture.md) — Core double-entry accounting, CoA, fiscal periods, journal immutability, COGS, tax/VAT review items, and platform-vs-tenant book separation.
-16. [Accounting Invariants](./accounting-invariants.md) — Seven precision classes, rounding policy, deferred trigger concurrency, multi-currency rules, and Nepal CA review items.
+16. [Accounting Invariants](./accounting-invariants.md) — Five precision dimensions, 16 monetary/quantity/cost/FX field classes, unresolved rounding policy (`OD-FIN-07`), deferred trigger concurrency, multi-currency minor units, and Nepal CA review items.
 17. [AI Governance](./ai-governance.md) — Provider-neutral AI gateway, 4-stage execution boundary, ChefAI & BusinessBrain, context builder, tool allowlists, hard prohibitions, and cost metering.
-18. [API Conventions](./api-conventions.md) — REST + OpenAPI 3.1 contracts, versioning, idempotency keys, cursor pagination, error envelopes, and client compatibility.
+18. [API Conventions](./api-conventions.md) — REST + OpenAPI 3.1 contracts, versioning, idempotency keys, cursor pagination, error envelopes, client compatibility, and admin/settlement boundaries.
 19. [Event Architecture](./event-architecture.md) — Transactional outbox/inbox, event taxonomy, idempotent consumers, retries, DLQs, and WebSocket signaling semantics.
 
 ### Verification, Migration, Operations & Governance
-20. [Testing Strategy](./testing-strategy.md) — Layered verification pyramid, 20 mandatory invariant test scenarios, and risk-based release gates.
-21. [Migration Plan](./migration-plan.md) — Ordered Wave 0C+ schema migration roadmap, expand/contract rules, rollback vs. forward-fix policy.
+20. [Testing Strategy](./testing-strategy.md) — Layered verification pyramid, 20 mandatory invariant test scenarios, risk-based release gates, and static validator scope/limitations.
+21. [Migration Plan](./migration-plan.md) — Ordered Wave 0C+ schema migration roadmap, `pasal_migrator` patterns under `FORCE ROW LEVEL SECURITY`, rollback vs. forward-fix policy, and 8 migration tests.
 22. [Deployment Environments](./deployment-environments.md) — Hybrid hosting model, environment separation (local through production), credential isolation, and CI/CD boundaries.
 23. [Observability and Recovery](./observability-and-recovery.md) — Structured telemetry, audit trails, SLOs, backup/restore verification, and disaster recovery runbooks.
 24. [Open Decisions](./open-decisions.md) — Consolidated register of proposed ADRs, Nepal statutory/accounting review items, and deferred technical choices.
 25. [Wave 0B Acceptance Report](./wave-0b-acceptance-report.md) — Independent Wave 0B architecture review, findings/repairs log, validation evidence, and acceptance recommendation.
+26. [Wave 0B.1 Acceptance Report](./wave-0b1-acceptance-report.md) — Wave 0B.1 architecture closure report covering Class A–D RLS, 5-role grants, `FORCE RLS` migrator strategy, 16-field numeric reconciliation, validator tests, and owner decision gate.
 
 ### Architecture Decision Records (ADRs)
 - [ADR Index](./adrs/README.md)

@@ -1,7 +1,7 @@
 # Open Decisions & Owner Review Register
 
-**Document Status:** Wave 0A Architecture Foundation  
-**Purpose:** Consolidate every decision that requires **Product Owner approval** or **Nepal-based domain/legal/accounting review** before Wave 0B implementation begins.
+**Document Status:** Wave 0B.1 Architecture Closure  
+**Purpose:** Consolidate every decision that requires **Product Owner approval** or **Nepal-based domain/legal/accounting review** before Wave 0C implementation begins.
 
 ---
 
@@ -11,11 +11,11 @@ Unlike [ADR-001](./adrs/ADR-001-postgresql.md) through [ADR-005](./adrs/ADR-005-
 
 | ADR | Proposal | Alternatives Evaluated | Decision Needed Before |
 |---|---|---|---|
-| [ADR-006](./adrs/ADR-006-modular-monolith.md) | **Modular Monolith** initial backend topology | Microservices from day one; serverless functions | Wave 0B repo scaffolding |
-| [ADR-007](./adrs/ADR-007-rest-openapi.md) | **REST APIs with OpenAPI 3.1** contracts | GraphQL; gRPC-only | Wave 0B API & Kotlin contract codegen |
-| [ADR-008](./adrs/ADR-008-transactional-outbox.md) | **Transactional Outbox & Inbox** in PostgreSQL | Direct Kafka/Redis pub-sub without outbox | Wave 0B messaging & event handlers |
-| [ADR-009](./adrs/ADR-009-offline-first-android.md) | **Offline-First Android** via Room + WorkManager | Online-only Android; third-party sync SDK (e.g., PowerSync/Realm) | Wave 0B Android `core-sync` implementation |
-| [ADR-010](./adrs/ADR-010-gemini-provider-adapter.md) | **Provider-Neutral Gemini Adapter** in `IntelligenceOS` | Direct Gemini SDK calls scattered in modules | Wave 0B `IntelligenceOS` gateway build |
+| [ADR-006](./adrs/ADR-006-modular-monolith.md) | **Modular Monolith** initial backend topology | Microservices from day one; serverless functions | Wave 0C repo scaffolding |
+| [ADR-007](./adrs/ADR-007-rest-openapi.md) | **REST APIs with OpenAPI 3.1** contracts | GraphQL; gRPC-only | Wave 0C API & Kotlin contract codegen |
+| [ADR-008](./adrs/ADR-008-transactional-outbox.md) | **Transactional Outbox & Inbox** in PostgreSQL | Direct Kafka/Redis pub-sub without outbox | Wave 0C messaging & event handlers |
+| [ADR-009](./adrs/ADR-009-offline-first-android.md) | **Offline-First Android** via Room + WorkManager | Online-only Android; third-party sync SDK (e.g., PowerSync/Realm) | Wave 0C Android `core-sync` implementation |
+| [ADR-010](./adrs/ADR-010-gemini-provider-adapter.md) | **Provider-Neutral Gemini Adapter** in `IntelligenceOS` | Direct Gemini SDK calls scattered in modules | Wave 0C `IntelligenceOS` gateway build |
 
 ---
 
@@ -29,11 +29,11 @@ Unlike [ADR-001](./adrs/ADR-001-postgresql.md) through [ADR-005](./adrs/ADR-005-
 | **OD-FIN-04** | **Default Inventory Valuation Method** | Selecting `FIFO` (batch/FEFO aligned) vs. `WEIGHTED_AVG` as the Nepal restaurant default in `InventoryOS` | Nepal CA |
 | **OD-FIN-05** | **Bikram Sambat (BS) Fiscal Calendar Table** | Authoritative BS-to-AD calendar mapping table for `finance.fiscal_years` and `accounting_periods` (`Shrawan`–`Ashadh`) | Nepal CA + Engineering |
 | **OD-FIN-06** | **Statutory Data Retention Duration** | Exact mandatory retention years (e.g., 6 vs. 7+ years under Nepal tax/company acts) for invoices, journals, and audit logs | Nepal Legal / CA |
-| **OD-FIN-07** | **Tax Rounding Level & Rounding Variance Policy** | Line-level vs. invoice-level tax rounding, `HALF_UP` vs. `HALF_EVEN`, and GL Rounding Variance account handling | Nepal CA + Product Owner |
+| **OD-FIN-07** | **Tax Rounding Mode, Boundary & Variance GL Policy** | Select `HALF_UP` vs. `HALF_EVEN`, line-level vs. invoice-level tax rounding, and whether bounded rounding residuals route into dominant revenue/tax lines or an explicitly approved `Rounding Variance` GL account (auto-posting disabled until approved) | Nepal CA + Product Owner |
 
 ---
 
-## 3. Technical & Operational Decisions Deferred to Wave 0B
+## 3. Technical & Operational Decisions Deferred to Owner / Wave 0C Gate
 
 | ID | Topic | Candidate Options | Impacted Modules |
 |---|---|---|---|

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""
+Negative and positive fixture unit tests for scripts/validate-architecture-docs.py.
+Uses isolated temporary copies so workspace documentation is never modified.
+"""
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REAL_DOCS_DIR = os.path.join(ROOT, "docs", "architecture")
+VALIDATOR_PATH = os.path.join(ROOT, "scripts", "validate-architecture-docs.py")
+
+spec = importlib.util.spec_from_file_location("validate_architecture_docs", VALIDATOR_PATH)
+validator = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(validator)
+
+
+class ArchitectureValidatorTests(unittest.TestCase):
+    def _copy_docs(self, tmp_root: str) -> str:
+        dest = os.path.join(tmp_root, "docs", "architecture")
+        shutil.copytree(REAL_DOCS_DIR, dest)
+        return dest
+
+    def test_real_docs_pass_via_cli(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, VALIDATOR_PATH, "--docs-dir", REAL_DOCS_DIR],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"CLI failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("Errors: 0", proc.stdout)
+
+    def test_catches_broken_relative_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\nSee [Missing](./does-not-exist.md).\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("broken link './does-not-exist.md'" in e for e in errors), errors)
+
+    def test_catches_broken_anchor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\nSee [Missing Anchor](./README.md#non-existent-anchor-xyz).\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("broken anchor './README.md#non-existent-anchor-xyz'" in e for e in errors), errors)
+
+    def test_catches_table_column_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\n| A | B |\n|---|---|\n| 1 |\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("table column count mismatch" in e for e in errors), errors)
+
+    def test_catches_odd_code_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\n```sql\nSELECT 1;\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("odd number of code fences" in e for e in errors), errors)
+
+    def test_catches_bad_mermaid_diagram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\n```mermaid\nflowchart INVALID_DIR\n    A --> B\n```\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("invalid flowchart direction" in e for e in errors), errors)
+
+    def test_catches_proposed_adr_marked_approved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            adr6 = os.path.join(docs_dir, "adrs", "ADR-006-modular-monolith.md")
+            with open(adr6, encoding="utf-8") as f:
+                txt = f.read().replace(
+                    "Proposed (Pending Owner Approval)", "Approved (Owner-Fixed)"
+                )
+            with open(adr6, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("ADR-006-modular-monolith.md" in e for e in errors), errors)
+
+    def test_catches_missing_domain_from_ownership_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            own = os.path.join(docs_dir, "domain-ownership-matrix.md")
+            with open(own, encoding="utf-8") as f:
+                txt = f.read().replace("ChefAI", "CulinaryRemoved")
+            with open(own, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("Domain missing from boundaries/ownership matrix: ChefAI" in e for e in errors), errors)
+
+    def test_catches_unknown_schema_table_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\nUnknown table `sales.non_existent_phantom_table`.\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("unknown schema.table reference 'sales.non_existent_phantom_table'" in e for e in errors), errors)
+
+    def test_catches_undefined_open_decision_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\nPending OD-FIN-99 decision.\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("undefined open decision 'OD-FIN-99'" in e for e in errors), errors)
+
+    def test_catches_missing_rls_class_or_role(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace("pasal_readonly_bi", "pasal_other_bi")
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("missing DB role 'pasal_readonly_bi'" in e for e in errors), errors)
+
+    def test_catches_missing_precision_dimension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ai = os.path.join(docs_dir, "accounting-invariants.md")
+            with open(ai, encoding="utf-8") as f:
+                txt = f.read().replace("Currency Quantum Precision", "Currency Scale")
+            with open(ai, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("missing precision dimension 'Currency Quantum Precision'" in e for e in errors), errors)
+
+    def test_catches_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            target = os.path.join(docs_dir, "system-overview.md")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("\npostgres://admin:supersecretpassword@db.example.com:5432/pasal\n")
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("potential secret pattern matched" in e for e in errors), errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,6 @@
 # Accounting Architecture (Double-Entry Core)
 
-**Document Status:** Wave 0B Reviewed Foundation  
+**Document Status:** Wave 0B.1 Architecture Closure  
 **Owner-Approved Constraint:** [ADR-005: Double-Entry Accounting from the Core](./adrs/ADR-005-double-entry-accounting.md)  
 **Related Documents:** [Accounting Invariants](./accounting-invariants.md), [Database Design](./database-design.md), [Domain Boundaries](./domain-boundaries.md), [Open Decisions](./open-decisions.md)
 
@@ -18,7 +18,7 @@ Per [ADR-005](./adrs/ADR-005-double-entry-accounting.md), **FinanceOS** implemen
 |---|---|---|
 | **Legal Entity** | Pasal SaaS company | Individual restaurant tenant |
 | **Events Recorded** | SaaS subscriptions, usage overages, SaaS invoices, SaaS receipts | Restaurant sales, COGS, wastage, supplier bills, cash shifts, payroll, expenses, VAT/service charge |
-| **Tables** | `platform.saas_invoices`, `platform.platform_ledger_entries` | `finance.accounts`, `finance.journal_entries`, `finance.journal_lines` |
+| **Tables** | `platform.saas_invoices`, `platform.platform_ledger_entries`, `platform.platform_ledger_lines` | `finance.accounts`, `finance.journal_entries`, `finance.journal_lines` |
 | **Access** | `PlatformOS` finance/admin roles only | Tenant `OWNER` / `ACCOUNTANT` roles only (RLS isolated) |
 | **Rule** | **Zero commingling:** SaaS fee is Pasal Platform AR/Revenue | **Zero commingling:** SaaS fee (if recorded) is tenant Expense/AP, never shared rows |
 
@@ -41,8 +41,8 @@ Seeded per tenant during onboarding from a customizable Nepal restaurant templat
 
 ### 3.3 Balanced Journal, Precision & Concurrency Invariants
 1. **Zero-Sum Balance:** For every `POSTED` `journal_entry`, `SUM(base_debit) == SUM(base_credit)` (and `SUM(debit) == SUM(credit)` per transaction currency) with `SUM(base_debit) > 0`, enforced both in `FinanceOS` domain logic and via a PostgreSQL `DEFERRABLE INITIALLY DEFERRED` constraint trigger on `finance.journal_lines`/`finance.journal_entries`.
-2. **Precision & Rounding Discipline:** Transactional money, unit prices, intermediate tax calculations, quantities, inventory valuation unit costs, exchange rates, and reporting outputs follow distinct numeric scales and explicit currency-minor-unit rounding (`NPR` = 2 decimals) as specified in [Accounting Invariants](./accounting-invariants.md).
-3. **Concurrent Posting Safety:** Period closure acquires an explicit `SELECT ... FOR UPDATE` lock on the target `finance.accounting_periods` row, preventing a concurrent posting transaction from committing into a period being closed. Cash register shifts enforce a partial unique open-shift constraint and row-level locking on reconciliation.
+2. **Five-Dimension Precision & Currency Quantum Discipline:** Storage, Calculation, Currency Quantum (ISO-4217 minor units, defaulting to `NPR` = `2` decimals without hardcoding NPR-only behavior), Posting, and Display scales are reconciled across all 16 monetary/quantity/cost/FX field classes in [Accounting Invariants](./accounting-invariants.md). Rounding mode, rounding boundary, and any GL rounding-variance handling remain unresolved under `OD-FIN-07`.
+3. **Concurrent Posting Safety:** Period closure acquires an explicit `SELECT ... FOR UPDATE` lock on the target `finance.accounting_periods` row, while every posting path acquires `SELECT ... FOR SHARE` on the target period row inside the posting transaction/trigger so concurrent postings cannot race into a closing period. Cash register shifts enforce a partial unique open-shift constraint and `FOR UPDATE` locking on reconciliation.
 4. **Immutability:** Once `status = 'POSTED'`, `journal_entries` and `journal_lines` **cannot** be updated or deleted (`REVOKE UPDATE, DELETE` + immutability trigger).
 5. **Corrections via Reversal Only:** Mistakes on posted journals are corrected by creating a new reversing entry (`reversed_entry_id` pointing to original) plus a corrected entry, preserving complete audit lineage.
 6. **Source Traceability & Idempotency:** Every automated journal carries `(source_domain, source_type, source_id)` and `UNIQUE(tenant_id, idempotency_key)` so retries or duplicate outbox deliveries never double-post.
@@ -76,12 +76,13 @@ Seeded per tenant during onboarding from a customizable Nepal restaurant templat
 
 ## 6. Nepal Regulatory & Professional Accounting Review Required
 
-> **Explicit Compliance Disclaimer:** Pasal **does not** claim Nepal Inland Revenue Department (IRD) CBMS/e-billing certification or statutory tax compliance in Wave 0A. Any future IRD e-billing integration requires formal regulatory audit, certification, and verified evidence.
+> **Explicit Compliance Disclaimer:** Pasal **does not** claim Nepal Inland Revenue Department (IRD) CBMS/e-billing certification or statutory tax compliance in Wave 0B / Wave 0B.1. Any future IRD e-billing integration requires formal regulatory audit, certification, and verified evidence.
 
-The following accounting design choices are flagged in [Open Decisions](./open-decisions.md) for sign-off by a **Nepal-qualified Chartered Accountant (CA) / tax advisor** prior to Wave 0B implementation:
-1. **VAT & Service Charge Treatment:** Exact 13% VAT calculation order relative to optional service charges, non-VAT vs. VAT-registered restaurant regimes, and PAN/VAT threshold rules.
-2. **Credit Notes vs. Voided Invoices:** Statutory sequence numbering and mandatory credit-note formats for post-issuance refunds/cancellations in Nepal.
-3. **Fiscal Year & BS Calendar Mapping:** Exact handling of Nepal BS leap/month-length variations (`Shrawan` to `Ashadh`) when closing periods and reporting year-end balances.
-4. **Inventory Valuation Policy:** Whether FIFO (FEFO batch-linked) or Weighted Average is mandated/preferred as default for Nepal restaurant tax reporting.
+The following accounting design choices are flagged in [Open Decisions](./open-decisions.md) for sign-off by a **Nepal-qualified Chartered Accountant (CA) / tax advisor** prior to Wave 0C implementation:
+1. **VAT & Service Charge Treatment (`OD-FIN-01`):** Exact 13% VAT calculation order relative to optional service charges, non-VAT vs. VAT-registered restaurant regimes, and PAN/VAT threshold rules.
+2. **Credit Notes vs. Voided Invoices (`OD-FIN-02`):** Statutory sequence numbering and mandatory credit-note formats for post-issuance refunds/cancellations in Nepal.
+3. **Fiscal Year & BS Calendar Mapping (`OD-FIN-05`):** Exact handling of Nepal BS leap/month-length variations (`Shrawan` to `Ashadh`) when closing periods and reporting year-end balances.
+4. **Inventory Valuation Policy (`OD-FIN-04`):** Whether FIFO (FEFO batch-linked) or Weighted Average is mandated/preferred as default for Nepal restaurant tax reporting.
 5. **Input VAT Recovery & Withholding (TDS):** Supplier invoice input-VAT eligibility and TDS withholding on rent/services/payroll.
 6. **Statutory Report Formats:** Exact Trial Balance, Schedule, and Annex formats expected by Nepali auditors.
+7. **Tax Rounding Mode, Boundary & Variance GL Policy (`OD-FIN-07`):** Selection of `HALF_UP` vs. `HALF_EVEN`, line-level vs. invoice-level tax rounding, and any GL rounding-variance account rules.

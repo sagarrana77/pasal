@@ -64,3 +64,16 @@ A release to **Staging** or **Production** is blocked automatically if any of th
 4. Any `OPEN` critical/high item in the [Threat Model](./threat-model.md) or [Security Review](./security-review.md) lacks implemented mitigation and test proof.
 5. Any accounting invariant in [Accounting Invariants](./accounting-invariants.md) or offline boundary in [Offline Operation Matrix](./offline-operation-matrix.md) fails verification.
 
+---
+
+## 4. Static Architecture Documentation Validator & Explicit Limitations
+
+Before Wave 0C implementation begins, deterministic repository hygiene is verified via:
+- `python3 scripts/validate-architecture-docs.py` — validates Markdown structure, fenced-code parity, table column parity, relative links & heading anchors, individual Mermaid diagram regex syntax, all 19 OS domains, all 14 schemas + `schema.table` references, ADR-001..010 `Approved (Owner-Fixed)` vs `Proposed (Pending Owner Approval)` markers, all 5 DB roles & 4 RLS classes (`Class A`–`Class D`), the 5 precision dimensions, `OD-FIN-*`/`OD-TEC-*` open-decision cross-references, core invariant cross-references, and placeholder/secret patterns.
+- `python3 -m unittest scripts/test-validate-architecture-docs.py -v` — executes negative-fixture tests proving each failure mode fails deterministically.
+
+> **Validator Scope Limitations & Non-Guarantees:** The static validator is a deterministic text/structure hygiene gate only. It **does not** replace:
+> - Real PostgreSQL 16+ execution of DDL, `FORCE ROW LEVEL SECURITY` policies, `REVOKE`/`GRANT` matrices, deferred journal triggers, or `pasal_migrator` lock/backfill safety (deferred to Wave 0C integration suites in [Security Review](./security-review.md) and [Migration Plan](./migration-plan.md)).
+> - Full CommonMark AST linting (`markdownlint`) or browser/CLI Mermaid rendering (`mmdc`), when those external CLIs are absent from the build container.
+> - Domain/statutory validation by a qualified Nepal Chartered Accountant (`OD-FIN-01`..`OD-FIN-07`).
+
