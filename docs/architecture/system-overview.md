@@ -85,7 +85,7 @@ flowchart TB
 1. **Authentication is never authorization.** External identity tokens (such as Firebase Auth JWTs) prove *who* is calling (`identity`), never *what* they can access. Every request traverses the full authorization chain documented in [Access Control](./access-control.md).
 2. **Database-enforced tenant boundary.** Even if application code omits a `WHERE tenant_id = ?` clause, PostgreSQL RLS blocks cross-tenant reads and writes.
 3. **Immutable financial and audit history.** Posted journal entries, tax records, stock ledger movements, and audit logs are append-only; corrections occur strictly via reversing entries or compensating movements.
-4. **Offline optimism is never financial finality.** Android devices may queue offline orders or cash intents in Room, clearly marked `PENDING_SYNC`, but only the server confirms stock reservations, receipts, payments, and posted accounting journals.
+4. **Offline optimism is never financial finality.** Android devices queue offline orders or cash intents in Room as `LOCAL_QUEUED` (slips marked *Offline Provisional — Pending Sync*), but only the server confirms stock reservations (`SERVER_CONFIRMED`), financial settlement (`SETTLED`), and posted accounting journals (`POSTED`).
 5. **Realtime channels are signals, not truth.** WebSockets notify KDS, Waiter, or Guest views that state changed; clients reconcile authoritative state from PostgreSQL-backed REST endpoints or versioned sync snapshots.
 6. **AI proposes; deterministic workflows dispose.** ChefAI and BusinessBrain produce validated proposals (draft recipes, draft purchase orders, insights) that require explicit human confirmation and authorized deterministic domain workflows.
 7. **Every user-facing feature has an administrative control surface.** Operational toggles, tax rules, printer routing, discounts, and AI quotas live in database-backed BusinessOS/PlatformOS configuration with granular RBAC and audit trails—never hardcoded in frontend bundles.
@@ -95,5 +95,5 @@ flowchart TB
 ## 5. Localization & Multi-Currency Readiness
 
 - **Languages:** English (`en`) and Nepali (`ne`, Devanagari UTF-8) are first-class from day one across database `jsonb`/translation structures, server validation error codes, receipt templates, and UI copy.
-- **Currency & Precision:** Monetary values use fixed-point `NUMERIC(18,4)` with explicit ISO-4217 currency codes (`NPR` default), avoiding floating-point arithmetic everywhere.
+- **Currency & Precision:** Monetary amounts avoid floating-point arithmetic everywhere: ledger/invoice storage uses `NUMERIC(18,4)` with currency-aware minor-unit rounding (`NPR` = 2 decimals), unit prices and inventory unit costs use `NUMERIC(18,6)`, and exchange rates use `NUMERIC(18,8)` (see [Accounting Invariants](./accounting-invariants.md)).
 - **Calendar & Fiscal Year:** Timestamps are stored in UTC (`TIMESTAMPTZ`), while tenant fiscal periods support Nepal's Bikram Sambat (BS) fiscal year boundaries (Shrawan–Ashadh) alongside Gregorian mappings (see [Accounting Architecture](./accounting-architecture.md) and [Open Decisions](./open-decisions.md)).

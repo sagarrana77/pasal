@@ -1,9 +1,9 @@
-# Pasal Architecture Documentation (Wave 0A)
+# Pasal Architecture Documentation (Wave 0A + Wave 0B)
 
 **Product:** Pasal — Intelligent Business Operating System  
 **Tagline:** Run smarter. Serve better. Grow together.  
 **Initial Market:** Restaurants in Nepal (with modular extensibility for future business verticals)  
-**Phase:** Wave 0A — Architecture & Engineering Foundation (Documentation-Only)
+**Phase:** Wave 0B — Architecture Acceptance, Security Review & Repository Establishment (Documentation-Only)
 
 ---
 
@@ -11,7 +11,7 @@
 
 This directory establishes the authoritative architecture, domain boundaries, database design, security model, double-entry accounting foundation, offline-first Android synchronization, AI governance, verification strategy, and operational plan for **Pasal**.
 
-Wave 0A is strictly a **documentation and architectural decision phase**. No application code, database migrations, cloud infrastructure provisioning, or production credential configuration are authorized in Wave 0A.
+Wave 0A and Wave 0B are strictly **documentation and architecture governance phases**. No application implementation, database migrations, cloud infrastructure provisioning, or production credential configuration are authorized.
 
 ---
 
@@ -22,7 +22,7 @@ All architecture documents strictly separate **Owner-Approved Decisions** from *
 | Classification | Meaning | Change Authority |
 |---|---|---|
 | **Approved (Owner-Fixed)** | Binding architectural constraints established by the Product Owner | May only be changed by explicit Product Owner instruction |
-| **Proposed (Pending Owner Approval)** | Engineering recommendations for Wave 0B+ implementation | Subject to Product Owner sign-off before implementation |
+| **Proposed (Pending Owner Approval)** | Engineering recommendations for Wave 0C+ implementation | Subject to Product Owner sign-off before implementation |
 
 ---
 
@@ -31,29 +31,35 @@ All architecture documents strictly separate **Owner-Approved Decisions** from *
 ### Core Architecture & Domain Model
 1. [System Overview](./system-overview.md) — High-level ecosystem topology, runtime planes, technology choices, and core invariants.
 2. [Product Scope](./product-scope.md) — Product pillars (Platform, Business, Experience), initial Nepal restaurant focus, localization, and anti-ERP scope guardrails.
-3. [Domain Boundaries](./domain-boundaries.md) — Ownership, invariants, permitted callers, and dependency DAG across all 19 OS domains.
-4. [Application Architecture](./application-architecture.md) — Native Android suite (POS, Waiter, Kitchen, Owner), Web Business Admin, Web Platform Admin, Customer QR Experience, and shared contracts.
+3. [Domain Boundaries](./domain-boundaries.md) — Ownership, invariants, overlap resolutions, and dependency DAG across all 19 OS domains.
+4. [Domain Ownership Matrix](./domain-ownership-matrix.md) — Authoritative per-domain tables, commands, queries, events, admin controls, and prohibited cross-writes.
+5. [Architecture Dependency Rules](./architecture-dependency-rules.md) — Enforceable module DAG, anti-cycle rules, and cross-domain invocation contracts.
+6. [Application Architecture](./application-architecture.md) — Native Android suite (POS, Waiter, Kitchen, Owner), Web Business Admin, Web Platform Admin, Customer QR Experience, and shared contracts.
 
 ### Data, Tenancy & Security
-5. [Database Design](./database-design.md) — Logical PostgreSQL schema catalogue across 14 schemas, data types, keys, concurrency, and retention.
-6. [Initial ERD](./initial-erd.md) — Logical entity-relationship diagrams across core domains and explicit logical-vs-physical limitations.
-7. [Tenant Isolation](./tenant-isolation.md) — Shared PostgreSQL multi-tenancy, RLS/`FORCE ROW LEVEL SECURITY`, non-owner runtime roles, transaction-local context, and worker isolation.
-8. [Access Control](./access-control.md) — End-to-end authorization pipeline (`identity → membership → tenant → branch → permissions → entitlements → business action`), RBAC, maker/checker, and Firebase Auth boundary.
-9. [Threat Model](./threat-model.md) — STRIDE-aligned threat analysis with impact, likelihood, mitigation, detection, and verification methods.
+7. [Database Design](./database-design.md) — Logical PostgreSQL schema catalogue across 14 schemas, data types, keys, concurrency, and retention.
+8. [Initial ERD](./initial-erd.md) — Logical entity-relationship diagrams across core domains and explicit logical-vs-physical limitations.
+9. [Tenant Isolation](./tenant-isolation.md) — Shared PostgreSQL multi-tenancy, permissive + restrictive RLS/`FORCE ROW LEVEL SECURITY`, non-owner runtime roles, transaction-local context, and worker isolation.
+10. [Access Control](./access-control.md) — End-to-end authorization pipeline (`identity → membership → tenant → branch → permissions → entitlements → business action`), RBAC, maker/checker, and Firebase Auth boundary.
+11. [Security Review](./security-review.md) — Release-blocking Wave 0B RLS, role-grant, view/`SECURITY DEFINER`, connection-pool, and multi-tenant isolation audit.
+12. [Threat Model](./threat-model.md) — STRIDE-aligned threat analysis with impact, likelihood, mitigation, detection, and verification methods.
 
 ### Core Subsystems
-10. [Offline Synchronization](./offline-sync.md) — Android Room + WorkManager offline-first architecture, idempotency, device revocation, conflict rules, and payment safety.
-11. [Accounting Architecture](./accounting-architecture.md) — Core double-entry accounting, CoA, fiscal periods, journal immutability, COGS, tax/VAT review items, and platform-vs-tenant book separation.
-12. [AI Governance](./ai-governance.md) — Provider-neutral AI gateway, ChefAI & BusinessBrain, context builder, tool allowlists, hard prohibitions, and cost metering.
-13. [API Conventions](./api-conventions.md) — REST + OpenAPI 3.1 contracts, versioning, idempotency keys, cursor pagination, error envelopes, and client compatibility.
-14. [Event Architecture](./event-architecture.md) — Transactional outbox/inbox, event taxonomy, idempotent consumers, retries, DLQs, and WebSocket signaling semantics.
+13. [Offline Synchronization](./offline-sync.md) — Android Room + WorkManager offline-first architecture, 5-stage payment lifecycle, device revocation, conflict rules, and unresolved TTL governance.
+14. [Offline Operation Matrix](./offline-operation-matrix.md) — Explicit matrix of offline-allowed, provisional, and strictly online-only operations across all Android apps.
+15. [Accounting Architecture](./accounting-architecture.md) — Core double-entry accounting, CoA, fiscal periods, journal immutability, COGS, tax/VAT review items, and platform-vs-tenant book separation.
+16. [Accounting Invariants](./accounting-invariants.md) — Seven precision classes, rounding policy, deferred trigger concurrency, multi-currency rules, and Nepal CA review items.
+17. [AI Governance](./ai-governance.md) — Provider-neutral AI gateway, 4-stage execution boundary, ChefAI & BusinessBrain, context builder, tool allowlists, hard prohibitions, and cost metering.
+18. [API Conventions](./api-conventions.md) — REST + OpenAPI 3.1 contracts, versioning, idempotency keys, cursor pagination, error envelopes, and client compatibility.
+19. [Event Architecture](./event-architecture.md) — Transactional outbox/inbox, event taxonomy, idempotent consumers, retries, DLQs, and WebSocket signaling semantics.
 
-### Verification, Migration & Operations
-15. [Testing Strategy](./testing-strategy.md) — Layered verification pyramid, 20 mandatory invariant test scenarios, and risk-based release gates.
-16. [Migration Plan](./migration-plan.md) — Ordered Wave 0B+ schema migration roadmap, expand/contract rules, rollback vs. forward-fix policy.
-17. [Deployment Environments](./deployment-environments.md) — Hybrid hosting model, environment separation (local through production), credential isolation, and CI/CD boundaries.
-18. [Observability and Recovery](./observability-and-recovery.md) — Structured telemetry, audit trails, SLOs, backup/restore verification, and disaster recovery runbooks.
-19. [Open Decisions](./open-decisions.md) — Consolidated register of proposed ADRs, Nepal statutory/accounting review items, and deferred technical choices.
+### Verification, Migration, Operations & Governance
+20. [Testing Strategy](./testing-strategy.md) — Layered verification pyramid, 20 mandatory invariant test scenarios, and risk-based release gates.
+21. [Migration Plan](./migration-plan.md) — Ordered Wave 0C+ schema migration roadmap, expand/contract rules, rollback vs. forward-fix policy.
+22. [Deployment Environments](./deployment-environments.md) — Hybrid hosting model, environment separation (local through production), credential isolation, and CI/CD boundaries.
+23. [Observability and Recovery](./observability-and-recovery.md) — Structured telemetry, audit trails, SLOs, backup/restore verification, and disaster recovery runbooks.
+24. [Open Decisions](./open-decisions.md) — Consolidated register of proposed ADRs, Nepal statutory/accounting review items, and deferred technical choices.
+25. [Wave 0B Acceptance Report](./wave-0b-acceptance-report.md) — Independent Wave 0B architecture review, findings/repairs log, validation evidence, and acceptance recommendation.
 
 ### Architecture Decision Records (ADRs)
 - [ADR Index](./adrs/README.md)

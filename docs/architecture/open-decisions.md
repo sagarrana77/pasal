@@ -29,6 +29,7 @@ Unlike [ADR-001](./adrs/ADR-001-postgresql.md) through [ADR-005](./adrs/ADR-005-
 | **OD-FIN-04** | **Default Inventory Valuation Method** | Selecting `FIFO` (batch/FEFO aligned) vs. `WEIGHTED_AVG` as the Nepal restaurant default in `InventoryOS` | Nepal CA |
 | **OD-FIN-05** | **Bikram Sambat (BS) Fiscal Calendar Table** | Authoritative BS-to-AD calendar mapping table for `finance.fiscal_years` and `accounting_periods` (`Shrawan`–`Ashadh`) | Nepal CA + Engineering |
 | **OD-FIN-06** | **Statutory Data Retention Duration** | Exact mandatory retention years (e.g., 6 vs. 7+ years under Nepal tax/company acts) for invoices, journals, and audit logs | Nepal Legal / CA |
+| **OD-FIN-07** | **Tax Rounding Level & Rounding Variance Policy** | Line-level vs. invoice-level tax rounding, `HALF_UP` vs. `HALF_EVEN`, and GL Rounding Variance account handling | Nepal CA + Product Owner |
 
 ---
 
@@ -40,6 +41,7 @@ Unlike [ADR-001](./adrs/ADR-001-postgresql.md) through [ADR-005](./adrs/ADR-005-
 | **OD-TEC-02** | **Production Hosting Provider** | Fly.io / Railway / Hetzner / AWS / GCP Cloud Run + managed PostgreSQL + Cloudflare R2 | `Deployment Environments`, Terraform/IaC |
 | **OD-TEC-03** | **Nepal Payment Gateway Priority Order** | Fonepay QR, eSewa, Khalti, ConnectIPS integration sequence and settlement webhook specs | `IntegrationOS`, `POSOS` |
 | **OD-TEC-04** | **Room Database Encryption (SQLCipher)** | Whether `POS`/`Waiter` local Room DBs require SQLCipher key wrapping via Android Keystore in Release 1 | `core-sync`, `core-security` |
-| **OD-TEC-05** | **Offline AuthZ Grace Window Duration** | Exact default TTL (`12h` vs. `24h`) before offline POS locks privileged operations | `TenantOS`, `Offline Sync` |
+| **OD-TEC-05** | **Offline AuthZ Grace Window Duration** | Configurable TTL before offline POS/Waiter locks privileged offline actions (remains unapproved; example candidates e.g. `12h` vs. `24h`) | `TenantOS`, `Offline Sync` |
 | **OD-TEC-06** | **Nepali Thermal Printing Method** | ESC/POS UTF-8 codepage support vs. rasterized bitmap rendering for crisp Devanagari on low-cost Nepal printers | `core-printing` (Android) |
 | **OD-TEC-07** | **Target SLOs & RPO/RTO Approval** | Confirm 99.9% POS API availability and `<= 5m` RPO / `<= 60m` RTO cost/ops trade-off | `Observability and Recovery` |
+| **OD-TEC-08** | **WhatsApp-Assisted Payment Adapter** | Select replaceable WhatsApp delivery/link provider (or manual deep-link share without paid BSP) while keeping PSP webhook settlement authoritative | `NotificationOS`, `IntegrationOS`, `POSOS` |

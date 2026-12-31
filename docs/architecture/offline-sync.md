@@ -11,12 +11,14 @@
 Restaurants in Nepal frequently experience intermittent internet connectivity. POS and Waiter apps must continue taking orders during WAN outages without corrupting accounting, inventory, or multi-device table state.
 
 1. **PostgreSQL Remains Authoritative:** Local Android Room storage is a bounded operational cache + durable outbound mutation queue, **never** the source of truth for stock, ledger balances, or settled external payments.
-2. **Explicit Local vs. Server-Confirmed State:** UI and printed slips must visibly distinguish:
-   - `PENDING_SYNC` (saved locally in Room, awaiting server acceptance),
-   - `CONFIRMED` (accepted and persisted in PostgreSQL),
-   - `CONFLICT_REVIEW` / `REJECTED` (server rejected due to stale authorization, stock block, or closed shift).
+2. **Five Canonical State Boundaries:** UI and printed slips must never conflate:
+   - **Pending offline intent (`LOCAL_QUEUED`):** Saved in local Room DB (`core-sync`), not yet acknowledged by server (slips marked *Offline Provisional — Pending Sync*).
+   - **Server accepted (`PROVISIONAL_OFFLINE`):** Server received and persisted the intent via `/api/v1/sync/push`, awaiting shift reconciliation or stock/price conflict clearance.
+   - **Server confirmed (`SERVER_CONFIRMED`):** Domain invariants (order, table, stock) validated and accepted in PostgreSQL.
+   - **Financially settled (`SETTLED`):** Cash reconciled to an open shift or digital PSP settlement verified via webhook/gateway.
+   - **Accounting posted (`POSTED`):** `FinanceOS` committed balanced, immutable `journal_entries` (`accounting_status = 'POSTED'`).
 3. **No Last-Write-Wins (LWW) for Financial or Inventory Operations:** LWW is strictly prohibited for orders, payments, refunds, cash shifts, and stock movements.
-4. **Offline Payments Are Never Treated as Finalized Digital Settlements:** An offline POS terminal may record a local `PROVISIONAL_CASH_RECEIPT` (or provisional customer slip marked *Offline Provisional*), but digital QR/card settlements cannot complete offline, and final invoice/journal posting happens only upon server acceptance.
+4. **Offline Payments Are Never Treated as Finalized Digital Settlements:** An offline POS terminal may record a local provisional cash collection intent (`LOCAL_QUEUED` -> `PROVISIONAL_OFFLINE` on sync), but digital QR/card settlements cannot finalize offline, and official invoice issuance/journal posting occurs only server-side. See [Offline Operation Matrix](./offline-operation-matrix.md).
 
 ---
 
@@ -47,12 +49,16 @@ stateDiagram-v2
 
 ---
 
-## 4. Device Identity, Revocation & Stale Authorization
+## 4. Device Identity, Revocation, Key Rotation & Stale Authorization
 
-- **Provisioning:** Devices pair to `(tenant_id, branch_id)` via an admin-generated short-lived pairing code, registering `identity.devices` (`status = 'ACTIVE'`).
-- **Cached AuthZ TTL:** Offline apps cache the signed `permissions_snapshot` and `entitlements_snapshot` with a strict policy TTL (e.g., max **24 hours** offline grace window configured in `tenant.business_settings`). Beyond TTL, offline creation of privileged actions locks until online re-verification.
-- **Revocation Enforcement:** If an owner revokes a device or membership while the device is offline, the very next `/api/v1/sync/push` or `/sync/pull` request returns `403 DEVICE_REVOKED` / `403 MEMBERSHIP_REVOKED`. The app immediately wipes sensitive local cache, halts queue upload, and flags un-synced provisional operations for supervisor audit.
-- **High-Risk Actions Prohibited Offline:** Refunds, maker/checker approvals, manual inventory adjustments, period closes, and role edits **cannot** execute offline—they require live online server validation.
+- **Provisioning & Local Storage Encryption:** Devices pair to `(tenant_id, branch_id)` via a short-lived admin pairing code, generating an Android Keystore hardware-backed keypair (`identity.devices`). Local Room database encryption (SQLCipher key wrapped via Keystore) is tracked in [Open Decisions](./open-decisions.md) (`OD-TEC-04`).
+- **Device Key Rotation:** Devices support non-disruptive key rotation (`POST /api/v1/sync/device/rotate-key`) signed by the existing Keystore key prior to expiry or compromise suspicion; the previous key is invalidated after grace confirmation.
+- **Unresolved Offline Authorization Grace TTL (`OD-TEC-05`):** Offline apps cache a server-signed `permissions_snapshot` and `entitlements_snapshot` with a configurable TTL stored in `tenant.business_settings`. **The exact default offline authorization TTL remains an open decision (`OD-TEC-05`) awaiting Product Owner approval**—no fixed duration is hard-coded in this architecture. Once the configured TTL expires, offline creation of new orders/cash intents locks until online re-verification.
+- **Revocation, Tenant Suspension & Staff Deactivation:** On the next `/api/v1/sync/push` or `/sync/pull`:
+  - Revoked device (`identity.devices.status = 'REVOKED'`) -> `403 DEVICE_REVOKED`
+  - Suspended tenant (`TENANT_SUSPENDED`) or deactivated staff (`MEMBERSHIP_DENIED` / `USER_DISABLED`) -> `403` immediate rejection
+  - Client immediately wipes cached tokens/sensitive local snapshots, halts queue upload, and preserves a minimal encrypted diagnostic reference for supervisor reconciliation.
+- **High-Risk Actions Prohibited Offline:** Refunds, maker/checker approvals, manual inventory adjustments, stocktake postings, period closes, role edits, and digital PSP confirmations **cannot** execute offline (see [Offline Operation Matrix](./offline-operation-matrix.md)).
 
 ---
 
@@ -69,8 +75,10 @@ stateDiagram-v2
 
 ---
 
-## 6. Multi-Device Consistency Protocol
+## 6. Causal Ordering, Interrupted Sync Recovery & Multi-Device Consistency
 
-1. **Delta Pull Cursor:** Clients maintain `last_sync_cursor` (server monotonic sequence / timestamp + tie-breaker ID) and pull incremental deltas via `GET /api/v1/sync/pull?branch_id=...&cursor=...`.
-2. **Push-Then-Pull:** WorkManager always flushes `pending_operations` in creation order (`/sync/push`) before applying delta snapshots (`/sync/pull`), avoiding local UI flicker.
-3. **WebSocket Acceleration:** When online, WebSockets act strictly as wake-up signals (`table.updated`, `ticket.created`), prompting an immediate `/sync/pull` delta fetch rather than mutating Room from raw socket payloads.
+1. **Causal Operation Sequencing:** Each device assigns a strictly monotonic local sequence (`client_seq`) alongside UUIDv7 `operation_id` and `parent_operation_id` (e.g., `order.line.add` references `order.create`). `/api/v1/sync/push` validates and applies batches in causal order within a tenant transaction, preventing out-of-order orphan line errors.
+2. **Recovery After Interrupted Sync:** If the app crashes or network drops mid-batch, WorkManager resumes from the unacknowledged operations in Room. Because every operation carries a unique `operation_id` (`UNIQUE(tenant_id, operation_id)`), replaying an already-accepted item returns the original server confirmation idempotently without duplicating orders, KOTs, or payments.
+3. **Delta Pull Cursor:** Clients maintain `last_sync_cursor` (server monotonic sequence + tie-breaker ID) and pull incremental deltas via `GET /api/v1/sync/pull?branch_id=...&cursor=...`.
+4. **Push-Then-Pull:** WorkManager always flushes `pending_operations` in creation/causal order (`/sync/push`) before applying delta snapshots (`/sync/pull`), avoiding local UI flicker.
+5. **WebSocket Acceleration:** When online, WebSockets act strictly as wake-up signals (`table.updated`, `ticket.created`), prompting an immediate `/sync/pull` delta fetch rather than mutating Room from raw socket payloads.

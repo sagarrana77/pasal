@@ -1,8 +1,8 @@
 # Accounting Architecture (Double-Entry Core)
 
-**Document Status:** Wave 0A Architecture Foundation  
+**Document Status:** Wave 0B Reviewed Foundation  
 **Owner-Approved Constraint:** [ADR-005: Double-Entry Accounting from the Core](./adrs/ADR-005-double-entry-accounting.md)  
-**Related Documents:** [Database Design](./database-design.md), [Domain Boundaries](./domain-boundaries.md), [Open Decisions](./open-decisions.md)
+**Related Documents:** [Accounting Invariants](./accounting-invariants.md), [Database Design](./database-design.md), [Domain Boundaries](./domain-boundaries.md), [Open Decisions](./open-decisions.md)
 
 ---
 
@@ -20,7 +20,7 @@ Per [ADR-005](./adrs/ADR-005-double-entry-accounting.md), **FinanceOS** implemen
 | **Events Recorded** | SaaS subscriptions, usage overages, SaaS invoices, SaaS receipts | Restaurant sales, COGS, wastage, supplier bills, cash shifts, payroll, expenses, VAT/service charge |
 | **Tables** | `platform.saas_invoices`, `platform.platform_ledger_entries` | `finance.accounts`, `finance.journal_entries`, `finance.journal_lines` |
 | **Access** | `PlatformOS` finance/admin roles only | Tenant `OWNER` / `ACCOUNTANT` roles only (RLS isolated) |
-| **Rule** | **Zero commingling** — a tenant's SaaS subscription fee is an **Expense/AP** in the tenant's books (if recorded) and **Revenue/AR** in Pasal Platform's books, never shared rows. |
+| **Rule** | **Zero commingling:** SaaS fee is Pasal Platform AR/Revenue | **Zero commingling:** SaaS fee (if recorded) is tenant Expense/AP, never shared rows |
 
 ---
 
@@ -39,11 +39,13 @@ Seeded per tenant during onboarding from a customizable Nepal restaurant templat
 - Period lifecycle: `OPEN` → `SOFT_CLOSED` (restricted to accountant adjustment role) → `CLOSED`.
 - **Closed Period Invariant:** Database constraint/trigger rejects any new `POSTED` journal entry whose `entry_date` falls in a `CLOSED` period. Adjustments to prior closed periods must post into the current `OPEN` period or follow a formal, maker/checker-approved, audited period-reopen workflow.
 
-### 3.3 Balanced Journal & Immutability Invariants
-1. **Zero-Sum Balance:** For every `POSTED` `journal_entry`, `SUM(debit) == SUM(credit)` and `SUM(debit) > 0`, enforced both in `FinanceOS` domain logic and via a PostgreSQL `DEFERRABLE INITIALLY DEFERRED` constraint trigger on `finance.journal_lines`/`finance.journal_entries`.
-2. **Immutability:** Once `status = 'POSTED'`, `journal_entries` and `journal_lines` **cannot** be updated or deleted (`REVOKE UPDATE, DELETE` + immutability trigger).
-3. **Corrections via Reversal Only:** Mistakes on posted journals are corrected by creating a new reversing entry (`reversed_entry_id` pointing to original) plus a corrected entry, preserving complete audit lineage.
-4. **Source Traceability & Idempotency:** Every automated journal carries `(source_domain, source_type, source_id)` and `UNIQUE(tenant_id, idempotency_key)` so retries or duplicate outbox deliveries never double-post.
+### 3.3 Balanced Journal, Precision & Concurrency Invariants
+1. **Zero-Sum Balance:** For every `POSTED` `journal_entry`, `SUM(base_debit) == SUM(base_credit)` (and `SUM(debit) == SUM(credit)` per transaction currency) with `SUM(base_debit) > 0`, enforced both in `FinanceOS` domain logic and via a PostgreSQL `DEFERRABLE INITIALLY DEFERRED` constraint trigger on `finance.journal_lines`/`finance.journal_entries`.
+2. **Precision & Rounding Discipline:** Transactional money, unit prices, intermediate tax calculations, quantities, inventory valuation unit costs, exchange rates, and reporting outputs follow distinct numeric scales and explicit currency-minor-unit rounding (`NPR` = 2 decimals) as specified in [Accounting Invariants](./accounting-invariants.md).
+3. **Concurrent Posting Safety:** Period closure acquires an explicit `SELECT ... FOR UPDATE` lock on the target `finance.accounting_periods` row, preventing a concurrent posting transaction from committing into a period being closed. Cash register shifts enforce a partial unique open-shift constraint and row-level locking on reconciliation.
+4. **Immutability:** Once `status = 'POSTED'`, `journal_entries` and `journal_lines` **cannot** be updated or deleted (`REVOKE UPDATE, DELETE` + immutability trigger).
+5. **Corrections via Reversal Only:** Mistakes on posted journals are corrected by creating a new reversing entry (`reversed_entry_id` pointing to original) plus a corrected entry, preserving complete audit lineage.
+6. **Source Traceability & Idempotency:** Every automated journal carries `(source_domain, source_type, source_id)` and `UNIQUE(tenant_id, idempotency_key)` so retries or duplicate outbox deliveries never double-post.
 
 ---
 

@@ -1,7 +1,7 @@
 # Domain Boundaries & Ownership (19 OS Modules)
 
-**Document Status:** Wave 0A Architecture Foundation  
-**Related Documents:** [Database Design](./database-design.md), [Event Architecture](./event-architecture.md), [ADR-006](./adrs/ADR-006-modular-monolith.md)
+**Document Status:** Wave 0B Reviewed & Accepted Foundation  
+**Related Documents:** [Domain Ownership Matrix](./domain-ownership-matrix.md), [Architecture Dependency Rules](./architecture-dependency-rules.md), [Database Design](./database-design.md), [Event Architecture](./event-architecture.md), [ADR-006](./adrs/ADR-006-modular-monolith.md)
 
 ---
 
@@ -35,7 +35,7 @@
 
 | Domain | PostgreSQL Schema | Primary Responsibilities | Core Invariants Owned | Permitted Direct Callers |
 |---|---|---|---|---|
-| **BusinessOS** | `catalog` (+ orchestrates `tenant` business settings) | Product/menu catalog, categories, variants, modifier groups, branch-specific pricing, tax profiles, time/availability schedules, menu publishing | Prices and tax rates non-negative; branch overrides cannot violate tenant catalog integrity; item deactivation preserves historical order snapshots | Web Business Admin, POSOS, TableOS, GuestOS, KitchenOS, ChefAI (read) |
+| **BusinessOS** | `catalog` | Product/menu catalog, categories, variants, modifier groups, branch-specific pricing, time/availability schedules, menu publishing, and admin-governed operational configuration workflows (delegating storage writes to `TenantOS` for `tenant.business_settings` / `tenant.tax_profiles`) | Prices non-negative; branch overrides cannot violate tenant catalog integrity; item deactivation preserves historical order snapshots | Web Business Admin, POSOS, TableOS, GuestOS, KitchenOS, ChefAI (read) |
 
 ### Layer 3: Frontline Restaurant & Fulfillment Operations
 
@@ -136,4 +136,18 @@ flowchart LR
     Pos & Kit & Inv & Proc & Fin & Ppl -. "Same-TX Outbox Write" .-> Msg
 ```
 
-**Acyclicity Rule:** Notice `FinanceOS` does **not** call `POSOS`, `InventoryOS`, `ProcurementOS`, or `PeopleOS`. Operational domains call `FinanceOS` (or emit outbox events consumed into `FinanceOS` with strict idempotency), keeping the dependency graph strictly acyclic.
+**Acyclicity Rule:** Notice `FinanceOS` does **not** call `POSOS`, `InventoryOS`, `ProcurementOS`, or `PeopleOS`. Operational domains call `FinanceOS` (or emit outbox events consumed into `FinanceOS` with strict idempotency), keeping the dependency graph strictly acyclic. See [Architecture Dependency Rules](./architecture-dependency-rules.md).
+
+---
+
+## 4. Resolution of Domain Ownership Overlaps
+
+1. **TenantOS vs. BusinessOS:** `TenantOS` exclusively owns `tenant.tenants`, `tenant.branches`, `tenant.business_settings`, and `tenant.tax_profiles` (entity identity, lifecycle, branch registry, fiscal/tax configuration). `BusinessOS` exclusively owns `catalog.*` (menus, variants, modifiers, branch prices/availability) and exposes business back-office workflows that delegate tenant setting mutations to `TenantOS` commands rather than writing `tenant.*` tables directly.
+2. **IdentityOS vs. AccessOS:** `IdentityOS` owns global authentication subjects (`identity.users`, `identity.auth_identities`), sessions, and cryptographic device identity/revocation (`identity.devices`). `AccessOS` owns tenant memberships, branch scopes, RBAC roles/permissions, maker/checker approvals, and tenant security audits (`access.*`). Authentication (`IdentityOS`) never implies authorization (`AccessOS`).
+3. **PlatformOS vs. SubscriptionOS:** Both reside in the `platform` schema with strictly partitioned tables: `PlatformOS` owns `platform_users`, `platform_audit_logs`, `platform_ledger_entries`, and `platform_ledger_lines` (tenant onboarding/suspension/support governance + SaaS-own accounting), whereas `SubscriptionOS` owns `plans`, `plan_entitlements`, `subscriptions`, `usage_meters`, and `saas_invoices` (entitlements, metering, SaaS billing).
+4. **FinanceOS vs. Platform Accounting:** `FinanceOS` owns tenant restaurant double-entry books (`finance.*`, RLS-isolated per tenant). `PlatformOS` owns Pasal SaaS company ledger entries (`platform.platform_ledger_entries` / `platform_ledger_lines`). Neither domain reads or writes the other's ledger tables.
+5. **IntelligenceOS vs. ChefAI & BusinessBrain:** `IntelligenceOS` owns the AI gateway, `LlmProviderPort` adapter, quota enforcement, tool allowlists, safety validators, and all `intelligence.*` tables. `ChefAI` and `BusinessBrain` are domain-specialized intelligence orchestrators (not separate schemas) that invoke `IntelligenceOS` using distinct read-only context contracts and proposal schemas.
+6. **IntegrationOS vs. NotificationOS:** Both share `messaging` schema with distinct table ownership: `IntegrationOS` owns `outbox_events`, `inbox_messages`, `integrations`, and `webhook_deliveries` (reliable messaging, PSP/WhatsApp/printer adapters); `NotificationOS` owns `notification_templates`, `notification_preferences`, and `notifications` (localized EN/NE push/SMS/email/WhatsApp template rendering and delivery tracking).
+
+See [Domain Ownership Matrix](./domain-ownership-matrix.md) for the authoritative per-domain table, command, query, event, and prohibition matrix.
+

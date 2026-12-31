@@ -61,4 +61,6 @@ A release to **Staging** or **Production** is blocked automatically if any of th
 1. Any of the 20 mandatory invariant scenarios fails.
 2. Any migration lacks a verified forward-fix/rollback test on production-like anonymized data.
 3. Static analysis, OpenAPI contract drift check, or secret scan reports critical/high findings.
-4. Any `OPEN` critical/high item in the threat register lacks implemented mitigation and test proof.
+4. Any `OPEN` critical/high item in the [Threat Model](./threat-model.md) or [Security Review](./security-review.md) lacks implemented mitigation and test proof.
+5. Any accounting invariant in [Accounting Invariants](./accounting-invariants.md) or offline boundary in [Offline Operation Matrix](./offline-operation-matrix.md) fails verification.
+

@@ -89,7 +89,7 @@ backend/
       http/           # OpenAPI validation, error envelopes, idempotency middleware
       localization/   # EN/NE message bundles & formatters
   workers/
-    outbox-relay/     # Polls integration.outbox -> dispatches internal/webhook/notification jobs
+    outbox-relay/     # Polls messaging.outbox_events -> dispatches internal/webhook/notification jobs
     ai-async/         # Executes long-running ChefAI / BusinessBrain generation tasks
     scheduler/        # Recurring stock expiry checks, period reminders, backup verifications
 ```
@@ -101,8 +101,11 @@ backend/
 
 ---
 
-## 5. Localization & Accessibility Baseline
+## 5. Localization, Accessibility, Control Surfaces & Ethical UX
 
-- **i18n Strategy:** Every user-facing string, validation message, report header, and receipt label uses stable translation keys with complete `en` and `ne` dictionaries. API error responses return machine-readable `error_code` values alongside localized `message` strings resolved from the `Accept-Language` header or user/branch preference.
-- **Accessibility:** Web apps target WCAG 2.1 AA (keyboard navigation, semantic landmarks, 4.5:1 text contrast, screen-reader labels). Android apps support TalkBack content descriptions, minimum 48dp touch targets (critical in busy kitchens and POS counters), and high-contrast modes.
-- **Ethical UX:** No dark patterns, no disguised subscription upsells, clear confirmation steps on irreversible actions (voids, refunds, period close, stock write-offs).
+- **i18n & Calendar/Timezone Strategy:** Every user-facing string, validation message, report header, and receipt label uses stable translation keys with complete English (`en`) and Nepali (`ne` Devanagari UTF-8) dictionaries. Timestamps store in UTC (`TIMESTAMPTZ`) and render in branch timezone (`Asia/Kathmandu`) with Bikram Sambat (BS) / Gregorian (AD) display support. Devanagari ESC/POS thermal printing support (codepage vs. raster bitmap) is tracked in [Open Decisions](./open-decisions.md) (`OD-TEC-06`).
+- **Accessibility & Responsive Design:**
+  - Web apps (`web-business`, `web-platform`, `web-guest`) target WCAG 2.1 AA: responsive mobile-through-desktop layouts, full keyboard navigation, semantic landmarks, 4.5:1 contrast, and `prefers-reduced-motion` support.
+  - Native Android apps support TalkBack content descriptions, minimum `48dp` touch targets (critical for busy kitchens and counter POS), high-contrast modes, and reduced-animation preferences.
+- **No Frontend-Only Hardcoded Operational Settings:** Every user-visible feature toggle, tax/service-charge rate, printer route, discount threshold, receipt footer, and notification preference is backed by authorized `BusinessOS`/`TenantOS`/`PlatformOS` database configuration with RBAC and audit logging—never hardcoded in client bundles.
+- **Ethical UX:** Zero dark patterns, no hidden fees or disguised subscription upsells, and explicit confirmation prompts on irreversible financial or stock actions.

@@ -86,3 +86,13 @@ sequenceDiagram
   1. WebSocket messages carry minimal metadata (`event_type`, `branch_id`, `entity_id`, `sync_cursor`)—never full financial payloads or unencrypted PII.
   2. Clients authenticate WebSocket subscriptions through `AccessOS` (or `GuestOS` for single-table guest sessions) and receive only events for their authorized `(tenant_id, branch_id)` (or `table_id`).
   3. On receiving a signal—or reconnecting after a drop—clients fetch authoritative state from REST `/api/v1/sync/pull` or resource endpoints. If WebSocket infrastructure is unavailable, clients degrade cleanly to short-interval polling.
+
+---
+
+## 5. External Integration Adapters (Replaceable & Non-Authoritative Messaging)
+
+1. **PSP Webhook Adapters (Fonepay, eSewa, Khalti, etc.):** Implemented behind `PaymentGatewayPort` in `IntegrationOS`; every inbound webhook requires provider signature verification and `messaging.webhook_deliveries` deduplication before invoking `POSOS`.
+2. **WhatsApp-Assisted Payment Workflows:** When configured by a tenant, `NotificationOS`/`IntegrationOS` may send an invoice summary or PSP payment link via a replaceable WhatsApp transport adapter (or zero-cost client deep-link share; see `OD-TEC-08`). **WhatsApp messages, screenshots, or chat replies never settle payments or issue official paid receipts**—settlement occurs strictly via verified PSP webhook or authorized manual bank-reconciliation confirmation.
+3. **Thermal Printers & Hardware Bridges:** Esc/POS drivers (`core-printing` on Android and optional LAN bridge) sit behind a printer port interface without coupling core `POSOS` or `KitchenOS` tables to vendor hardware protocols.
+4. **No Mandatory Paid External Services:** Core messaging, outbox/inbox, and local/LAN printing work without requiring paid third-party message brokers or paid SaaS notification vendors unless explicitly approved by the owner.
+

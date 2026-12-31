@@ -13,13 +13,15 @@
 | **Primary Keys** | `UUID` (`uuidv7()` recommended for B-tree locality) | Globally unique across offline Android clients and server; avoids sequence contention |
 | **Tenant Scoping** | `tenant_id UUID NOT NULL` on every tenant-owned table | Required for PostgreSQL RLS (`tenant_id = current_setting('app.current_tenant_id', true)::uuid`) |
 | **Composite Tenant FKs** | `(tenant_id, target_id)` references `target(tenant_id, id)` | Prevents cross-tenant foreign-key linking even if UUIDs are guessed |
-| **Money Amounts** | `NUMERIC(18, 4) NOT NULL` | Exact decimal arithmetic for line totals, tax splits, sub-paisa rounding, and ledger lines |
+| **Transactional Money** | `NUMERIC(18, 4) NOT NULL` storage + currency-aware minor-unit scale (`NPR` = 2 decimals; see [Accounting Invariants](./accounting-invariants.md)) | Prevents float drift while enforcing currency-specific rounding on settlement & posting |
+| **Unit Prices & Tax Intermediates** | `NUMERIC(18, 6)` for fractional UOM unit prices & tax intermediates; `NUMERIC(18, 4)` for settled line/invoice amounts | Avoids mid-calculation rounding loss on weighted items and tax splits |
 | **Currency Codes** | `CHAR(3) NOT NULL DEFAULT 'NPR'` | Explicit ISO-4217 code on monetary documents and accounts |
 | **Quantities & Yields** | `NUMERIC(18, 6) NOT NULL` | Accurate recipe conversions (grams, ml, kg, portions) without float drift |
-| **Exchange Rates** | `NUMERIC(18, 8)` | Future multi-currency support without schema rewrite |
+| **Inventory Valuation Unit Cost** | `NUMERIC(18, 6) NOT NULL` unit cost; `NUMERIC(18, 4)` extended value | Prevents weighted-average cost drift across high-volume small-UOM deductions |
+| **Exchange Rates** | `NUMERIC(18, 8)` + rate snapshot timestamp | Future multi-currency conversion without schema rewrite |
 | **Timestamps** | `TIMESTAMPTZ NOT NULL DEFAULT now()` | Always stored in UTC; displayed in tenant timezone (`Asia/Kathmandu`) and AD/BS |
 | **Localized Text** | `JSONB` (e.g., `{"en": "...", "ne": "..."}`) or explicit `_en`/`_ne` columns on high-query labels | First-class English and Nepali Devanagari UTF-8 support |
-| **Optimistic Concurrency** | `version INTEGER NOT NULL DEFAULT 1` on mutable aggregates (`orders`, `tables`, `stock_items`, `pos_devices`, `recipes`) | Detects lost updates across multi-device POS/Waiter/Web clients |
+| **Optimistic Concurrency** | `version INTEGER NOT NULL DEFAULT 1` on mutable aggregates (`sales.orders`, `service.tables`, `inventory.batches`, `identity.devices`, `kitchen.recipes`) | Detects lost updates across multi-device POS/Waiter/Web clients |
 | **Idempotency** | `idempotency_key` / `operation_id UUID` + unique partial/composite indexes `(tenant_id, operation_id)` | Safe retries for offline sync, API requests, webhooks, and journal posting |
 
 ---
@@ -95,8 +97,8 @@
 | `sales.orders` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `order_no`, `order_channel` (`POS`,`WAITER`,`QR_GUEST`), `table_id NULL`, `guest_session_id NULL`, `status` (`DRAFT`,`OPEN`,`CONFIRMED`,`SETTLED`,`CANCELLED`,`VOIDED`), `operation_id UUID`, `version`, `created_by`, `UNIQUE(tenant_id, operation_id)`, `UNIQUE(tenant_id, branch_id, order_no)` | Optimistic concurrency via `version`; cancelled/voided requires reason & permission |
 | `sales.order_lines` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `order_id`, `variant_id`, `item_name_snapshot_i18n`, `qty NUMERIC(18,6)`, `unit_price NUMERIC(18,4)`, `modifiers_snapshot JSONB`, `tax_amount NUMERIC(18,4)`, `line_total NUMERIC(18,4)`, `line_status` (`ACTIVE`,`VOIDED`) | Snapshots prevent historical mutation if catalog changes |
 | `sales.discounts` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `order_id`, `order_line_id NULL`, `discount_type` (`PERCENT`,`FIXED`), `amount NUMERIC(18,4)`, `reason`, `approval_request_id NULL` | Threshold discounts linked to `access.approval_requests` |
-| `sales.invoices` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `order_id`, `invoice_no`, `fiscal_year_code`, `subtotal`, `discount_total`, `service_charge_total`, `tax_total`, `grand_total`, `currency`, `status` (`ISSUED`,`VOIDED`), `issued_at`, `UNIQUE(tenant_id, branch_id, fiscal_year_code, invoice_no)` | **Immutable** once `ISSUED`; corrections via credit notes / refunds |
-| `sales.payments` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `cash_shift_id NULL`, `method` (`CASH`,`CARD`,`QR_WALLET`,`BANK_TRANSFER`,`CREDIT`), `provider_ref`, `amount NUMERIC(18,4)`, `currency`, `status` (`PENDING`,`SETTLED`,`FAILED`,`REVERSED`), `operation_id UUID`, `UNIQUE(tenant_id, operation_id)` | Offline cash/external intents enter `PENDING` or `PROVISIONAL` until server confirmation |
+| `sales.invoices` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `order_id`, `invoice_no`, `fiscal_year_code`, `subtotal`, `discount_total`, `service_charge_total`, `tax_total`, `grand_total`, `currency`, `status` (`PROVISIONAL_OFFLINE`,`ISSUED`,`VOIDED`), `issued_at`, `UNIQUE(tenant_id, branch_id, fiscal_year_code, invoice_no)` | **Immutable** once `ISSUED`; offline receipts remain `PROVISIONAL_OFFLINE` until server acceptance; post-issue reversals follow `OD-FIN-02` |
+| `sales.payments` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `cash_shift_id NULL`, `method` (`CASH`,`CARD`,`QR_WALLET`,`BANK_TRANSFER`,`CREDIT`), `provider_ref`, `amount NUMERIC(18,4)`, `currency`, `status` (`PROVISIONAL_OFFLINE`,`PENDING`,`SERVER_CONFIRMED`,`SETTLED`,`FAILED`,`REVERSED`), `accounting_status` (`UNPOSTED`,`POSTED`), `operation_id UUID`, `UNIQUE(tenant_id, operation_id)` | Offline cash intents enter `PROVISIONAL_OFFLINE` on server accept; external PSP awaits webhook for `SETTLED`; `POSTED` requires `FinanceOS` journal |
 | `sales.payment_allocations` | Tenant+Branch | `id PK`, `tenant_id`, `payment_id`, `invoice_id`, `allocated_amount NUMERIC(18,4)` | Supports split tender & partial allocations |
 | `sales.refunds` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `invoice_id`, `payment_id NULL`, `amount NUMERIC(18,4)`, `reason`, `approval_request_id`, `operation_id UUID`, `status` (`APPROVED`,`POSTED`), `UNIQUE(tenant_id, operation_id)` | Enforces `SUM(refunds) <= settled_amount` and maker/checker approval |
 
@@ -129,8 +131,8 @@
 | Table | Scope | Key Columns & Constraints | Lifecycle & Immutability |
 |---|---|---|---|
 | `inventory.items` | Tenant | `id PK`, `tenant_id`, `sku`, `name_i18n`, `base_uom`, `storage_condition` (`AMBIENT`,`CHILLED`,`FROZEN`), `allergens JSONB`, `valuation_method` (`FIFO`,`WEIGHTED_AVG`), `reorder_point NUMERIC(18,6)`, `is_active`, `UNIQUE(tenant_id, sku)` | Allergen & storage metadata consumed by ChefAI |
-| `inventory.batches` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `item_id`, `batch_code`, `received_at`, `expiry_date`, `unit_cost NUMERIC(18,4)`, `qty_remaining NUMERIC(18,6)`, `safety_status` (`SAFE`,`HOLD`,`EXPIRED`,`RECALLED`), `version`, `CHECK (qty_remaining >= 0)` | Non-negative constraint blocks silent negative batch corruption |
-| `inventory.movements` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `item_id`, `batch_id NULL`, `movement_type` (`RECEIPT`,`SALE_DEDUCTION`,`WASTAGE`,`STOCKTAKE_ADJ`,`TRANSFER_IN`,`TRANSFER_OUT`,`REVERSAL`), `qty_delta NUMERIC(18,6)`, `unit_cost NUMERIC(18,4)`, `total_cost NUMERIC(18,4)`, `source_type`, `source_id`, `idempotency_key`, `created_at`, `UNIQUE(tenant_id, idempotency_key)` | **Append-only ledger**; never updated/deleted |
+| `inventory.batches` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `item_id`, `batch_code`, `received_at`, `expiry_date`, `unit_cost NUMERIC(18,6)`, `qty_remaining NUMERIC(18,6)`, `safety_status` (`SAFE`,`HOLD`,`EXPIRED`,`RECALLED`), `version`, `CHECK (qty_remaining >= 0)` | Non-negative constraint blocks silent negative batch corruption |
+| `inventory.movements` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `item_id`, `batch_id NULL`, `movement_type` (`RECEIPT`,`SALE_DEDUCTION`,`WASTAGE`,`STOCKTAKE_ADJ`,`TRANSFER_IN`,`TRANSFER_OUT`,`REVERSAL`), `qty_delta NUMERIC(18,6)`, `unit_cost NUMERIC(18,6)`, `total_cost NUMERIC(18,4)`, `source_type`, `source_id`, `idempotency_key`, `created_at`, `UNIQUE(tenant_id, idempotency_key)` | **Append-only ledger**; never updated/deleted |
 | `inventory.reservations` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `item_id`, `order_id`, `reserved_qty NUMERIC(18,6)`, `status` (`ACTIVE`,`COMMITTED`,`RELEASED`), `expires_at` | Prevents overselling across concurrent orders |
 | `inventory.stocktakes` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `status` (`OPEN`,`COUNTED`,`APPROVED`,`POSTED`), `counted_by`, `approved_by`, `posted_at` | Generates variance movements + FinanceOS adjustment journal on approval |
 | `inventory.wastage_logs` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `item_id`, `batch_id`, `qty NUMERIC(18,6)`, `reason_code` (`SPOILAGE`,`EXPIRED`,`PREP_ERROR`,`DAMAGED`), `recorded_by`, `approval_request_id NULL` | Emits inventory movement + FinanceOS wastage expense journal |
@@ -154,7 +156,7 @@
 | `finance.fiscal_years` | Tenant | `id PK`, `tenant_id`, `code` (e.g., `FY_2083_84`), `start_date`, `end_date`, `status` (`OPEN`,`CLOSED`), `UNIQUE(tenant_id, code)` | Supports Nepal BS fiscal calendar boundaries |
 | `finance.accounting_periods` | Tenant | `id PK`, `tenant_id`, `fiscal_year_id`, `period_no`, `name_i18n`, `start_date`, `end_date`, `status` (`OPEN`,`SOFT_CLOSED`,`CLOSED`) | `CLOSED` periods reject new postings via trigger/constraint |
 | `finance.journal_entries` | Tenant+Branch(opt) | `id PK`, `tenant_id`, `branch_id NULL`, `period_id`, `entry_no`, `entry_date`, `source_domain`, `source_type`, `source_id`, `idempotency_key`, `status` (`DRAFT`,`POSTED`,`REVERSED`), `reversed_entry_id NULL`, `posted_by`, `posted_at`, `UNIQUE(tenant_id, idempotency_key)` | **Immutable once `POSTED`** (DB trigger blocks `UPDATE`/`DELETE` on posted rows except linking `reversed_entry_id` via controlled reversal flow) |
-| `finance.journal_lines` | Tenant | `id PK`, `tenant_id`, `journal_entry_id`, `line_no`, `account_id`, `branch_id NULL`, `debit NUMERIC(18,4) CHECK (debit >= 0)`, `credit NUMERIC(18,4) CHECK (credit >= 0)`, `currency`, `memo`, `CHECK ((debit > 0 AND credit = 0) OR (credit > 0 AND debit = 0))` | Deferred constraint trigger verifies `SUM(debit) = SUM(credit)` on `POSTED` commit |
+| `finance.journal_lines` | Tenant | `id PK`, `tenant_id`, `journal_entry_id`, `line_no`, `account_id`, `branch_id NULL`, `debit NUMERIC(18,4) CHECK (debit >= 0)`, `credit NUMERIC(18,4) CHECK (credit >= 0)`, `currency`, `exchange_rate NUMERIC(18,8) DEFAULT 1`, `base_debit NUMERIC(18,4)`, `base_credit NUMERIC(18,4)`, `memo`, `CHECK ((debit > 0 AND credit = 0) OR (credit > 0 AND debit = 0))` | Deferred constraint trigger verifies `SUM(base_debit) = SUM(base_credit)` and `SUM(debit) = SUM(credit)` per currency on `POSTED` commit |
 | `finance.cash_registers` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `code`, `name`, `gl_account_id`, `is_active` | Physical drawer/till linked to cash GL account |
 | `finance.cash_shifts` | Tenant+Branch | `id PK`, `tenant_id`, `branch_id`, `register_id`, `cashier_user_id`, `opening_float NUMERIC(18,4)`, `expected_closing NUMERIC(18,4)`, `counted_closing NUMERIC(18,4)`, `variance NUMERIC(18,4)`, `status` (`OPEN`,`CLOSED`,`RECONCILED`), `opened_at`, `closed_at` | One `OPEN` shift per register (`UNIQUE(tenant_id, register_id) WHERE status='OPEN'`) |
 | `finance.cash_movements` | Tenant+Branch | `id PK`, `tenant_id`, `shift_id`, `movement_type` (`PAY_IN`,`PAY_OUT`,`SALE_CASH`,`REFUND_CASH`,`DROP`), `amount NUMERIC(18,4)`, `reason`, `approval_request_id NULL`, `journal_entry_id NULL` | Append-only drawer events |
@@ -194,8 +196,21 @@
 
 ---
 
-## 3. Retention, Deletion & Audit Considerations
+## 3. Logical-to-Physical Child Table Expansion (Wave 0C DDL Scope)
 
-- **Immutable Legal/Financial Records:** `finance.journal_entries`, `finance.journal_lines`, `sales.invoices`, `inventory.movements`, `access.audit_logs`, and `platform.platform_audit_logs` are protected from hard deletion during statutory retention windows (Nepal tax/accounting retention typically 6+ years — pending professional review in [Open Decisions](./open-decisions.md)).
+The 82 tables catalogued above represent the **logical entity inventory**. During Wave 0C physical DDL engineering, header aggregates explicitly normalize into child tables including:
+- `platform.platform_ledger_lines` (PlatformOS SaaS ledger double-entry lines)
+- `sales.order_line_modifiers` (normalized modifier snapshots per order line) and `sales.credit_notes` (if Nepal CA review `OD-FIN-02` mandates distinct credit-note documents)
+- `inventory.stocktake_lines` (per-item/batch physical count variances)
+- `procurement.purchase_order_lines`, `procurement.goods_receipt_lines`, `procurement.supplier_invoice_lines`
+- `people.payroll_lines` (per-employee earnings, deductions, SSF/TDS withholdings)
+- `messaging.notification_templates` and `messaging.notification_preferences`
+
+---
+
+## 4. Retention, Deletion & Audit Considerations
+
+- **Immutable Legal/Financial Records:** `finance.journal_entries`, `finance.journal_lines`, `sales.invoices`, `inventory.movements`, `access.audit_logs`, and `platform.platform_audit_logs` are protected from hard deletion during statutory retention windows (mandatory Nepal tax/accounting retention duration tracked in [Open Decisions](./open-decisions.md) `OD-FIN-06`).
 - **PII Erasure / Right-to-Be-Forgotten:** When a user or guest requests deletion, `identity.users` PII (`email`, `phone`, `display_name`) is pseudonymized (`redacted-<uuid>`) while retaining surrogate UUID foreign keys so historical financial and audit integrity remains intact.
 - **Tenant Offboarding:** Tenant lifecycle transitions to `OFFBOARDED`, exports are generated to encrypted object storage (`R2`), active sessions/devices are revoked, and data is retained for a configurable cooling-off + statutory hold before cryptographic/partitioned purge.
+

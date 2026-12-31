@@ -55,7 +55,7 @@ To preserve focus and prevent overengineering in Wave 0B+, scope is explicitly b
 | **Inventory & Procurement** | Batch & expiry tracking, FIFO/weighted valuation (per accounting review), stock reservations, wastage, stocktakes, supplier POs, GRNs, supplier bills | Automated EDI supply-chain logistics, customs/import brokerage |
 | **Accounting & Cash** | Core double-entry CoA, automated operational postings, fiscal periods, cash shifts, AR/AP, basic fixed assets, trial balance/P&L/balance sheet | Consolidated multi-country statutory tax filing, automated bank treasury sweeps |
 | **People** | Staff roster, shift schedules, attendance logs, basic payroll runs | Complex multi-state tax withholding engines, enterprise recruiting/ATS |
-| **Payments** | Cash, card/QR external terminal recording, Nepal QR/wallet webhook verification adapters (e.g., Fonepay/eSewa/Khalti adapters via IntegrationOS) | Becoming a licensed Payment Service Provider (PSP) or holding regulated escrow funds |
+| **Payments** | Cash, card/QR external terminal recording, Nepal QR/wallet webhook verification adapters (e.g., Fonepay/eSewa/Khalti adapters via `IntegrationOS`), WhatsApp-assisted payment link/invoice sharing (via replaceable `NotificationOS`/`IntegrationOS` adapter; WhatsApp messages never self-confirm settlement—requires verified PSP webhook or authorized manual reconciliation) | Becoming a licensed Payment Service Provider (PSP) or holding regulated escrow funds |
 | **Localization** | English & Nepali UI/receipts, NPR currency, BS/AD date display support | Multi-language RTL packs beyond EN/NE in Release 1 |
 
 ---
