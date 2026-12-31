@@ -61,7 +61,7 @@ All architecture documents strictly separate **Owner-Approved Decisions** from *
 24. [Open Decisions](./open-decisions.md) — Consolidated register of proposed ADRs, Nepal statutory/accounting review items, and deferred technical choices.
 25. [Wave 0B Acceptance Report](./wave-0b-acceptance-report.md) — Independent Wave 0B architecture review, findings/repairs log, validation evidence, and acceptance recommendation.
 26. [Wave 0B.1 Acceptance Report](./wave-0b1-acceptance-report.md) — Wave 0B.1 architecture closure report covering Class A–D RLS, 16-field numeric reconciliation, validator tests, and owner decision gate.
-27. [Wave 0B.2 Acceptance Report](./wave-0b2-acceptance-report.md) — Wave 0B.2 security policy and migrator consistency closure correcting `row_security` semantics, Patterns A–D (`Pattern C` deferred), Class B per-table & Class C worker policies, 5-role access matrix, and 30-case verification matrix.
+27. [Wave 0B.2 Acceptance Report](./wave-0b2-acceptance-report.md) — Wave 0B.2 (+ Wave 0B.2.1 addendum) security policy and migrator consistency closure covering `row_security` semantics, Patterns A–D (`Pattern C` deferred), Class B per-table & Class C worker policies (`outbox_events` `PERMISSIVE` column-restricted dispatch vs. `inbox_messages`/`notification_templates` paired `PERMISSIVE`+`RESTRICTIVE`), 5-role access matrix, and 30-case verification matrix.
 
 ### Architecture Decision Records (ADRs)
 - [ADR Index](./adrs/README.md)

@@ -215,6 +215,92 @@ class ArchitectureValidatorTests(unittest.TestCase):
             errors, _, _ = validator.validate_docs(docs_dir, tmp)
             self.assertTrue(any("missing RLS/migration verification case #30" in e for e in errors), errors)
 
+    def test_catches_worker_restrictive_policy_on_outbox_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace(
+                    "CREATE POLICY outbox_worker_relay_permissive ON messaging.outbox_events",
+                    "CREATE POLICY outbox_worker_restrictive ON messaging.outbox_events\n"
+                    "  AS RESTRICTIVE FOR ALL TO pasal_worker_relay\n"
+                    "  USING (tenant_id = app_security.safe_current_tenant_uuid());\n"
+                    "CREATE POLICY outbox_worker_relay_permissive ON messaging.outbox_events",
+                )
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(
+                any("messaging.outbox_events must NOT apply a RESTRICTIVE policy to pasal_worker_relay or PUBLIC" in e for e in errors),
+                errors,
+            )
+
+    def test_catches_public_restrictive_policy_on_outbox_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace(
+                    "CREATE POLICY outbox_app_tenant_restrictive ON messaging.outbox_events\n  AS RESTRICTIVE FOR ALL TO pasal_app_runtime",
+                    "CREATE POLICY outbox_app_tenant_restrictive ON messaging.outbox_events\n  AS RESTRICTIVE FOR ALL TO PUBLIC",
+                )
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(
+                any("messaging.outbox_events must NOT apply a RESTRICTIVE policy to pasal_worker_relay or PUBLIC" in e for e in errors),
+                errors,
+            )
+
+    def test_catches_unrestricted_outbox_select_payload_and_update_grants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace(
+                    "GRANT SELECT (id, tenant_id, event_type, event_version, aggregate_type, aggregate_id, trace_id, status, attempts, next_retry_at, created_at)",
+                    "GRANT SELECT (id, tenant_id, payload)",
+                ).replace(
+                    "GRANT UPDATE (status, attempts, next_retry_at)",
+                    "GRANT UPDATE",
+                )
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(any("must exclude raw 'payload'" in e for e in errors), errors)
+            self.assertTrue(any("must be strictly column-restricted to (status, attempts, next_retry_at)" in e for e in errors), errors)
+
+    def test_catches_false_outbox_paired_restrictive_claim_in_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            rep = os.path.join(docs_dir, "wave-0b2-acceptance-report.md")
+            with open(rep, "a", encoding="utf-8") as f:
+                f.write(
+                    "\n- **`messaging.outbox_events`, `messaging.inbox_messages`:** `pasal_worker_relay` uses paired `PERMISSIVE` and `RESTRICTIVE` policies.\n"
+                )
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(
+                any("inaccurate claim that messaging.outbox_events uses paired worker PERMISSIVE+RESTRICTIVE policies" in e for e in errors),
+                errors,
+            )
+
+    def test_catches_missing_inbox_worker_restrictive_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = self._copy_docs(tmp)
+            ti = os.path.join(docs_dir, "tenant-isolation.md")
+            with open(ti, encoding="utf-8") as f:
+                txt = f.read().replace(
+                    "CREATE POLICY inbox_worker_restrictive ON messaging.inbox_messages\n  AS RESTRICTIVE FOR ALL TO pasal_worker_relay",
+                    "CREATE POLICY inbox_worker_restrictive ON messaging.inbox_messages\n  AS PERMISSIVE FOR ALL TO pasal_worker_relay",
+                )
+            with open(ti, "w", encoding="utf-8") as f:
+                f.write(txt)
+            errors, _, _ = validator.validate_docs(docs_dir, tmp)
+            self.assertTrue(
+                any("messaging.inbox_messages must pair RESTRICTIVE SQL policy for pasal_worker_relay" in e for e in errors),
+                errors,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,8 @@ Full SQL patterns and policy bindings are defined in [Tenant Isolation](./tenant
 
 The Wave 0B.1 ambiguity on `platform.subscriptions` (where `pasal_worker_relay` appeared in policy examples/matrices inconsistently) is resolved cleanly in [Tenant Isolation](./tenant-isolation.md) and [Security Review](./security-review.md):
 - **`platform.subscriptions`, `platform.usage_meters`, `platform.saas_invoices`:** **`pasal_worker_relay` is explicitly DENIED** (removed from both `PERMISSIVE` and `RESTRICTIVE` policies, zero grants, matching `security-review.md`). Subscription/metering writes execute synchronously via `pasal_app_runtime` and `pasal_platform_runtime`.
-- **`messaging.outbox_events`, `messaging.inbox_messages`, `messaging.notification_templates`:** **`pasal_worker_relay` is explicitly AUTHORIZED** with paired `PERMISSIVE` and `RESTRICTIVE` policies matching its exact relay/deduplication/template-read duties inside single-tenant `withTenantContext` transactions.
+- **`messaging.outbox_events`:** **`pasal_worker_relay` is explicitly AUTHORIZED for minimal cross-tenant envelope dispatch via `PERMISSIVE` policies without a worker-specific `RESTRICTIVE` policy** (column-restricted `GRANT SELECT` omitting `payload` and `GRANT UPDATE (status, attempts, next_retry_at)`, `WITH CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED', 'DLQ'))`, `INSERT`/`DELETE` withheld; `pasal_app_runtime` retains its `RESTRICTIVE` tenant guardrail). The relay closes its `FOR UPDATE SKIP LOCKED` poll/claim transaction before opening a fresh per-event `withTenantContext(event.tenantId, ...)` transaction.
+- **`messaging.inbox_messages`, `messaging.notification_templates`:** **`pasal_worker_relay` is explicitly AUTHORIZED with paired `PERMISSIVE` and `RESTRICTIVE` policies** executed inside single-tenant `withTenantContext` transactions (or explicit `tenant_id IS NULL` platform context).
 
 ---
 
@@ -135,3 +136,20 @@ Upgraded `scripts/validate-architecture-docs.py` (dependency-free Python 3) and 
 
 - **Non-Execution Confirmation:** No application implementation, SQL migrations, DDL execution, PostgreSQL connections, database writes, cloud provisioning, credential setup, paid services, production operations, or starter-file changes occurred in Wave 0B.2.
 - **Recommendation:** **Accepted** for Wave 0B.2 architecture closure (all documentation inconsistencies resolved and static checks pass; live PostgreSQL execution, external Mermaid/Markdown linting, and Owner/Nepal CA sign-offs remain gates prior to Wave 0C).
+
+---
+
+## 13. Wave 0B.2.1 Addendum — Narrow Outbox Worker Policy Consistency Correction
+
+- **Date:** 2026-12-31
+- **Observed External Baseline (Not Present Locally):** `c745c09f35609c86331aad16fdf850468cb1208a` (`git remote -v` empty; verified local parent `f8d5e7e4a6acb6d815ae232b5e17ac414f058c62`)
+- **Scope:** Documentation & static validator correction only (**Wave 0C Not Authorized**)
+
+### Defect Identified & Preserved Relay Boundary
+- **Inaccuracy Corrected:** Section 6 previously grouped `messaging.outbox_events` with `messaging.inbox_messages` and `messaging.notification_templates` as having paired `PERMISSIVE` and `RESTRICTIVE` policies for `pasal_worker_relay`. In reality, `messaging.outbox_events` intentionally omits a worker-specific `RESTRICTIVE` policy so `pasal_worker_relay` can perform cross-tenant `FOR UPDATE SKIP LOCKED` dispatch polling, while `pasal_app_runtime` keeps its `RESTRICTIVE` policy and `inbox_messages` / `notification_templates` retain paired `PERMISSIVE` + `RESTRICTIVE` worker policies.
+- **Safeguards Added Without Breaking Cross-Tenant Dispatch:**
+  1. Added explicit `REVOKE ALL` and column-level `GRANT SELECT` (envelope metadata only; raw `payload JSONB` excluded from cross-tenant polling) + `GRANT UPDATE (status, attempts, next_retry_at)` on `messaging.outbox_events` in [Tenant Isolation](./tenant-isolation.md).
+  2. Added explicit paired `PERMISSIVE` + `RESTRICTIVE` SQL policy examples for `messaging.inbox_messages` and `messaging.notification_templates`.
+  3. Codified the three-phase transaction boundary: Phase 1 short cross-tenant poll/claim TX (`FOR UPDATE SKIP LOCKED` + `next_retry_at` lease) closes before Phase 2 fresh per-event `withTenantContext(event.tenantId, ...)` consumer execution, followed by Phase 3 status update (`PUBLISHED`, `FAILED`, or `DLQ`).
+- **Recorded Limitation (Not Masked):** PostgreSQL `WITH CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED', 'DLQ'))` validates allowed status names only and does not itself prevent non-monotonic status transitions or unleased concurrent updates once a poll TX closes; concurrent correctness relies on `FOR UPDATE SKIP LOCKED` + `next_retry_at` visibility leases + `messaging.inbox_messages` deduplication and remains a mandatory live PostgreSQL verification gate in Wave 0C (`SEC-08` in [Security Review](./security-review.md)).
+- **Static Validator Expansion:** Upgraded `scripts/validate-architecture-docs.py` and `scripts/test-validate-architecture-docs.py` to enforce the outbox dispatch vs. inbox/template split, column-restricted `GRANT SELECT`/`UPDATE` on `messaging.outbox_events`, closed-poll-TX -> `withTenantContext` boundaries, and prohibition of false worker-`RESTRICTIVE` claims on `messaging.outbox_events`. **Static documentation checks do not prove live PostgreSQL RLS enforcement.**

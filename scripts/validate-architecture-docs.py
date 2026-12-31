@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Pasal Architecture Documentation Static Validator (Wave 0B.2)
+Pasal Architecture Documentation Static Validator (Wave 0B.2.1)
 Zero external dependencies; validates Markdown structure, tables, relative links/anchors,
 individual Mermaid regex syntax, domain/schema/table cross-references, ADR statuses,
 5 DB roles & 4 RLS classes, Class B per-table & Class C SQL PERMISSIVE/RESTRICTIVE alignment,
-absence of prohibited row_security=off bypass claims, Patterns A-D migrator consistency,
-5 precision dimensions, OD-* open-decision integrity, 30-case security matrix coverage,
-and secret/placeholder hygiene.
+outbox dispatch PERMISSIVE-only vs inbox/template paired PERMISSIVE+RESTRICTIVE boundaries,
+column-restricted outbox GRANTs, absence of prohibited row_security=off bypass claims,
+Patterns A-D migrator consistency, 5 precision dimensions, OD-* open-decision integrity,
+30-case security matrix coverage, and secret/placeholder hygiene.
 
 NOTE: Static documentation check only — never proves runtime PostgreSQL SQL/RLS execution
 or replaces Mermaid CLI (mmdc) / CommonMark AST linting when those tools are absent.
@@ -228,6 +229,89 @@ def _check_sql_rls_composition(ti_txt: str, errors: list[str]) -> None:
                 errors.append(
                     f"tenant-isolation.md: SQL RESTRICTIVE policy on '{tbl}' targets '{role}' without matching PERMISSIVE policy"
                 )
+
+    # Wave 0B.2.1 Class C messaging boundary checks:
+    # 1. messaging.outbox_events keeps PERMISSIVE dispatch for pasal_worker_relay without a worker or PUBLIC RESTRICTIVE policy.
+    if "pasal_worker_relay" not in permissive_roles.get("messaging.outbox_events", set()):
+        errors.append("tenant-isolation.md: messaging.outbox_events must define PERMISSIVE SQL policies for pasal_worker_relay")
+    outbox_restrictive = {r.upper() for r in restrictive_roles.get("messaging.outbox_events", set())}
+    if "PASAL_WORKER_RELAY" in outbox_restrictive or "PUBLIC" in outbox_restrictive:
+        errors.append(
+            "tenant-isolation.md: messaging.outbox_events must NOT apply a RESTRICTIVE policy to pasal_worker_relay or PUBLIC (breaks cross-tenant envelope dispatch)"
+        )
+    if "pasal_app_runtime" not in permissive_roles.get("messaging.outbox_events", set()) or "PASAL_APP_RUNTIME" not in outbox_restrictive:
+        errors.append("tenant-isolation.md: messaging.outbox_events must pair PERMISSIVE and RESTRICTIVE policies for pasal_app_runtime")
+
+    # 2. messaging.inbox_messages and messaging.notification_templates must pair PERMISSIVE + RESTRICTIVE for pasal_worker_relay.
+    for scoped_tbl in ("messaging.inbox_messages", "messaging.notification_templates"):
+        if "pasal_worker_relay" not in permissive_roles.get(scoped_tbl, set()):
+            errors.append(f"tenant-isolation.md: {scoped_tbl} must define PERMISSIVE SQL policy for pasal_worker_relay")
+        if "pasal_worker_relay" not in restrictive_roles.get(scoped_tbl, set()):
+            errors.append(f"tenant-isolation.md: {scoped_tbl} must pair RESTRICTIVE SQL policy for pasal_worker_relay")
+
+    # 3. Column-restricted GRANTS on messaging.outbox_events for pasal_worker_relay (exclude payload from SELECT; restrict UPDATE columns).
+    if not re.search(r"REVOKE\s+ALL\s+ON\s+messaging\.outbox_events\s+FROM\s+PUBLIC", sql_text, re.I):
+        errors.append("tenant-isolation.md: missing explicit REVOKE ALL ON messaging.outbox_events FROM PUBLIC")
+
+    worker_sel_grants = re.findall(
+        r"GRANT\s+SELECT\s*(?:\(([^)]+)\))?\s+ON\s+messaging\.outbox_events\s+TO\s+[^;]*\bpasal_worker_relay\b",
+        sql_text,
+        re.I | re.S,
+    )
+    if not worker_sel_grants:
+        errors.append("tenant-isolation.md: missing column-restricted GRANT SELECT (...) ON messaging.outbox_events TO pasal_worker_relay")
+    else:
+        for cols_raw in worker_sel_grants:
+            cols = {c.strip().lower() for c in cols_raw.split(",") if c.strip()}
+            if not cols:
+                errors.append("tenant-isolation.md: pasal_worker_relay SELECT grant on messaging.outbox_events must be column-restricted (cannot be table-wide)")
+            elif "payload" in cols:
+                errors.append("tenant-isolation.md: pasal_worker_relay cross-tenant SELECT grant on messaging.outbox_events must exclude raw 'payload'")
+
+    worker_upd_grants = re.findall(
+        r"GRANT\s+UPDATE\s*(?:\(([^)]+)\))?\s+ON\s+messaging\.outbox_events\s+TO\s+[^;]*\bpasal_worker_relay\b",
+        sql_text,
+        re.I | re.S,
+    )
+    if not worker_upd_grants:
+        errors.append("tenant-isolation.md: missing column-restricted GRANT UPDATE (status, attempts, next_retry_at) ON messaging.outbox_events TO pasal_worker_relay")
+    else:
+        for cols_raw in worker_upd_grants:
+            cols = {c.strip().lower() for c in cols_raw.split(",") if c.strip()}
+            if cols != {"status", "attempts", "next_retry_at"}:
+                errors.append(
+                    "tenant-isolation.md: pasal_worker_relay UPDATE grant on messaging.outbox_events must be strictly column-restricted to (status, attempts, next_retry_at)"
+                )
+
+
+def _check_outbox_doc_claims(ti_txt: str, sr_txt: str, rep_txt: str, errors: list[str]) -> None:
+    """Reject inaccurate claims that outbox_events pairs a worker RESTRICTIVE policy and enforce TX-boundary docs."""
+    outbox_group_claim = re.compile(
+        r"outbox_events[`'\"]?,\s*[`'\"]?(?:messaging\.)?inbox_messages[^\n]{0,140}\bpaired\s+`?PERMISSIVE`?\s+(?:and|\+)\s+`?RESTRICTIVE`?",
+        re.I,
+    )
+    outbox_direct_claim = re.compile(
+        r"outbox_events[^.\n;]{0,120}\bpaired\s+`?PERMISSIVE`?\s+(?:and|\+)\s+`?RESTRICTIVE`?[^.\n;]{0,80}\b(?:worker|pasal_worker_relay)\b",
+        re.I,
+    )
+    claim_neg_guard = re.compile(
+        r"\b(?:without|no\s+worker|omits?|inaccurately|falsely|previously|never|not|correction|defect)\b",
+        re.I,
+    )
+    for fname, content in [
+        ("tenant-isolation.md", ti_txt),
+        ("security-review.md", sr_txt),
+        ("wave-0b2-acceptance-report.md", rep_txt),
+    ]:
+        if not content:
+            continue
+        for ln_no, line in enumerate(content.splitlines(), 1):
+            if (outbox_group_claim.search(line) or outbox_direct_claim.search(line)) and not claim_neg_guard.search(line):
+                errors.append(f"{fname}:{ln_no}: inaccurate claim that messaging.outbox_events uses paired worker PERMISSIVE+RESTRICTIVE policies")
+
+    if ti_txt:
+        if "withTenantContext" not in ti_txt or "close" not in ti_txt.lower():
+            errors.append("tenant-isolation.md: must explicitly document closing the outbox poll TX before per-event withTenantContext")
 
 
 def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str], list[str], dict]:
@@ -478,13 +562,18 @@ def validate_docs(docs_dir: str, rel_base: str | None = None) -> tuple[list[str]
             errors.append("migration-plan.md: missing Pattern B failure rollback behavior")
 
     # Consistency between migration-plan.md and acceptance reports
+    rep_b2_txt = ""
     for rep_name in ["wave-0b1-acceptance-report.md", "wave-0b2-acceptance-report.md"]:
         rep_path = os.path.join(docs_dir, rep_name)
         if os.path.exists(rep_path):
             with open(rep_path, encoding="utf-8") as f:
                 rep_txt = f.read()
+            if rep_name == "wave-0b2-acceptance-report.md":
+                rep_b2_txt = rep_txt
             if "Pattern C" in rep_txt and "deferred" not in rep_txt.lower():
                 errors.append(f"{rep_name}: must preserve Pattern C deferred status")
+
+    _check_outbox_doc_claims(ti_txt, sr_txt, rep_b2_txt, errors)
 
     # 6. Numeric precision dimensions & unresolved rounding policy checks
     ai_txt = _read_required_file(os.path.join(docs_dir, "accounting-invariants.md"), errors, rel_base)

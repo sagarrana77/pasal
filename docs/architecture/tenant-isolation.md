@@ -1,8 +1,8 @@
 # Tenant Isolation & Database Security Architecture
 
-**Document Status:** Wave 0B.2 Security Policy & Migrator Consistency Closure  
-**Owner-Approved Constraint:** [ADR-003: Shared PostgreSQL Database with Strict Tenant Isolation](./adrs/ADR-003-shared-database-tenancy.md)  
-**Related Documents:** [Security Review](./security-review.md), [Access Control](./access-control.md), [Database Design](./database-design.md), [Migration Plan](./migration-plan.md)
+- **Document Status:** Wave 0B.2.1 Security Policy, Migrator & Outbox Worker Consistency Closure
+- **Owner-Approved Constraint:** [ADR-003: Shared PostgreSQL Database with Strict Tenant Isolation](./adrs/ADR-003-shared-database-tenancy.md)
+- **Related Documents:** [Security Review](./security-review.md), [Access Control](./access-control.md), [Database Design](./database-design.md), [Migration Plan](./migration-plan.md)
 
 ---
 
@@ -60,16 +60,23 @@ Every Class C table enforces `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECU
 **Explicit Resolution of the `platform.subscriptions` Worker Policy Defect:**
 - `platform.subscriptions`, `platform.usage_meters`, and `platform.saas_invoices` are governed synchronously by `PlatformOS`/`SubscriptionOS` (`pasal_platform_runtime`) and read/metered synchronously by tenant API handlers (`pasal_app_runtime`). **`pasal_worker_relay` does NOT need direct access to these three tables.**
 - Accordingly, `pasal_worker_relay` receives **zero** grants, **no** `PERMISSIVE` policy, and is **removed** from the `RESTRICTIVE` policies on `platform.subscriptions`, `platform.usage_meters`, and `platform.saas_invoices`. Any worker read against those tables fails cleanly (`permission denied`).
-- Conversely, `pasal_worker_relay` **IS** explicitly authorized with both `PERMISSIVE` and `RESTRICTIVE` policies on `messaging.outbox_events`, `messaging.inbox_messages`, and `messaging.notification_templates`:
+- Conversely, `pasal_worker_relay` **IS** explicitly authorized on `messaging.outbox_events`, `messaging.inbox_messages`, and `messaging.notification_templates`, with a **crucial architectural distinction** between cross-tenant outbox polling and single-tenant consumer execution:
+  - **`messaging.outbox_events` (Dispatch Envelope Polling Only — No Worker `RESTRICTIVE` Policy):** `pasal_worker_relay` receives `PERMISSIVE` `SELECT` and `UPDATE` policies **without** a worker-specific `RESTRICTIVE` tenant policy so it can poll minimal dispatch envelopes across tenants (`FOR UPDATE SKIP LOCKED`), while `pasal_app_runtime` remains guarded by its role-targeted `RESTRICTIVE` tenant policy (`outbox_app_tenant_restrictive`). Cross-tenant `SELECT` is column-restricted (omitting `payload JSONB`) and `UPDATE` is column-restricted to `(status, attempts, next_retry_at)`. The relay **must close** its polling/claim transaction before opening a fresh per-event `withTenantContext(event.tenantId, ...)` transaction for consumer execution.
+  - **`messaging.inbox_messages` & `messaging.notification_templates` (Per-Event Tenant Execution — Paired `PERMISSIVE` + `RESTRICTIVE`):** Executed inside per-event single-tenant `withTenantContext(event.tenantId, ...)` transactions (or explicit `tenant_id IS NULL` global platform context) and bound by **both** `PERMISSIVE` and `RESTRICTIVE` policies on `pasal_worker_relay`.
 
 | Class C Table | `pasal_app_runtime` Effective Policy | `pasal_platform_runtime` Effective Policy | `pasal_worker_relay` Effective Policy |
 |---|---|---|---|
 | `platform.subscriptions` | `SELECT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT, UPDATE` (`PERMISSIVE`: `true`; `DELETE` denied) | **DENIED** (no grant, no `PERMISSIVE`, not in `RESTRICTIVE`) |
 | `platform.usage_meters` | `SELECT, INSERT, UPDATE` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT, UPDATE` (`PERMISSIVE`: `true`; `DELETE` denied) | **DENIED** (no grant, no policy) |
 | `platform.saas_invoices` | `SELECT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT`; `UPDATE` pre-`ISSUED` (`PERMISSIVE`: `true`) | **DENIED** (no grant, no policy) |
-| `messaging.outbox_events` | `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT` (`PERMISSIVE`: `tenant_id IS NULL` for platform events; `SELECT` envelope) | **AUTHORIZED:** `SELECT, UPDATE (status, attempts, next_retry_at)` (`PERMISSIVE FOR SELECT, UPDATE TO pasal_worker_relay USING (true) WITH CHECK (status IN ('PENDING','PUBLISHED','FAILED','DLQ'))`) |
-| `messaging.inbox_messages` | `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT` (`PERMISSIVE`: `true`) | **AUTHORIZED:** `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `(tenant_id IS NULL AND safe_current_tenant_uuid() IS NULL) OR tenant_id = safe_current_tenant_uuid()`) |
-| `messaging.notification_templates` | `SELECT` (`tenant_id IS NULL OR tenant_id = safe_current_tenant_uuid()`); `INSERT, UPDATE, DELETE` (`tenant_id = safe_current_tenant_uuid()`) via paired `PERMISSIVE` + `RESTRICTIVE` | `SELECT, INSERT, UPDATE, DELETE` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id IS NULL` global defaults only) | **AUTHORIZED:** `SELECT` only (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id IS NULL OR tenant_id = safe_current_tenant_uuid()`) |
+| `messaging.outbox_events` | `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT, INSERT` (`PERMISSIVE`: `tenant_id IS NULL` for platform events; `SELECT` envelope) | **AUTHORIZED (Dispatch only; no worker `RESTRICTIVE`):** column-restricted `SELECT` (`id`, `tenant_id`, `event_type`, `event_version`, `aggregate_type`, `aggregate_id`, `trace_id`, `status`, `attempts`, `next_retry_at`, `created_at` — `payload` excluded) and `UPDATE (status, attempts, next_retry_at)` via `PERMISSIVE` policies (`WITH CHECK (status IN ('PENDING','PUBLISHED','FAILED','DLQ'))`); `INSERT`/`DELETE` withheld |
+| `messaging.inbox_messages` | `SELECT, INSERT` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id = safe_current_tenant_uuid()`) | `SELECT` (`PERMISSIVE`: `true`) | **AUTHORIZED (Paired `PERMISSIVE` + `RESTRICTIVE`):** `SELECT, INSERT` (`(tenant_id IS NULL AND safe_current_tenant_uuid() IS NULL) OR tenant_id = safe_current_tenant_uuid()`) |
+| `messaging.notification_templates` | `SELECT` (`tenant_id IS NULL OR tenant_id = safe_current_tenant_uuid()`); `INSERT, UPDATE, DELETE` (`tenant_id = safe_current_tenant_uuid()`) via paired `PERMISSIVE` + `RESTRICTIVE` | `SELECT, INSERT, UPDATE, DELETE` (`PERMISSIVE` + `RESTRICTIVE`: `tenant_id IS NULL` global defaults only) | **AUTHORIZED (Paired `PERMISSIVE` + `RESTRICTIVE`):** `SELECT` only (`tenant_id IS NULL OR tenant_id = safe_current_tenant_uuid()`) |
+
+> **Outbox Safeguard Boundary & Documented Limitation (Wave 0B.2.1):**
+> 1. Column-level `REVOKE ALL` + `GRANT UPDATE (status, attempts, next_retry_at)` enforces immutability of `id`, `tenant_id`, `event_type`, `event_version`, `aggregate_type`, `aggregate_id`, `payload`, `trace_id`, and `created_at` at the PostgreSQL privilege layer (RLS `WITH CHECK` alone cannot block column rewrites under table-wide `UPDATE`).
+> 2. Omitting `payload` from `pasal_worker_relay`'s cross-tenant `SELECT` grant prevents unrestricted cross-tenant payload inspection during polling; consumers running inside `withTenantContext(event.tenantId, ...)` re-read authorized Class D aggregates directly (`(aggregate_type, aggregate_id)`) or, if raw `payload` is required, use a narrow `pasal_secdef_owner` `SECURITY DEFINER` getter asserting `tenant_id = app_security.safe_current_tenant_uuid()` (never cross-tenant).
+> 3. **Known PostgreSQL `WITH CHECK` Limitation:** `WITH CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED', 'DLQ'))` validates allowed state labels only—it does not enforce monotonic state-machine transitions or per-worker claim leases across closed transactions. Concurrent relay safety therefore relies on `FOR UPDATE SKIP LOCKED` claiming a short visibility lease via `next_retry_at` inside the poll TX before closing it, paired with `messaging.inbox_messages` `UNIQUE(consumer_name, message_id)` idempotency; Wave 0C DDL/tests must verify transition/lease triggers or application state guards.
 
 ### 2.4 Class D — Ordinary Tenant-Owned Business Tables
 
@@ -174,7 +181,20 @@ CREATE POLICY subscriptions_platform_permissive ON platform.subscriptions
   AS PERMISSIVE FOR ALL TO pasal_platform_runtime
   USING (true) WITH CHECK (true);
 
--- CLASS C Example (messaging.outbox_events): Worker explicitly authorized for relay dispatch
+-- CLASS C Example (messaging.outbox_events):
+-- Deliberate separation:
+--   * pasal_app_runtime has paired PERMISSIVE + RESTRICTIVE tenant isolation.
+--   * pasal_worker_relay has PERMISSIVE dispatch-only policies + column-restricted GRANTs
+--     (NO worker-specific RESTRICTIVE policy, preserving authorized cross-tenant envelope polling;
+--      poll TX must commit/close before opening per-event withTenantContext(event.tenantId, ...)).
+REVOKE ALL ON messaging.outbox_events FROM PUBLIC, pasal_app_runtime, pasal_platform_runtime, pasal_worker_relay, pasal_readonly_bi;
+GRANT SELECT, INSERT ON messaging.outbox_events TO pasal_app_runtime;
+GRANT SELECT, INSERT ON messaging.outbox_events TO pasal_platform_runtime;
+GRANT SELECT (id, tenant_id, event_type, event_version, aggregate_type, aggregate_id, trace_id, status, attempts, next_retry_at, created_at)
+  ON messaging.outbox_events TO pasal_worker_relay;
+GRANT UPDATE (status, attempts, next_retry_at)
+  ON messaging.outbox_events TO pasal_worker_relay;
+
 ALTER TABLE messaging.outbox_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE messaging.outbox_events FORCE ROW LEVEL SECURITY;
 
@@ -202,6 +222,98 @@ CREATE POLICY outbox_platform_events_permissive ON messaging.outbox_events
 CREATE POLICY outbox_platform_select_permissive ON messaging.outbox_events
   AS PERMISSIVE FOR SELECT TO pasal_platform_runtime
   USING (tenant_id IS NULL);
+
+-- CLASS C Example (messaging.inbox_messages): Paired PERMISSIVE + RESTRICTIVE for app & worker inside event TX
+REVOKE ALL ON messaging.inbox_messages FROM PUBLIC, pasal_app_runtime, pasal_platform_runtime, pasal_worker_relay, pasal_readonly_bi;
+GRANT SELECT, INSERT ON messaging.inbox_messages TO pasal_app_runtime, pasal_worker_relay;
+GRANT SELECT ON messaging.inbox_messages TO pasal_platform_runtime;
+
+ALTER TABLE messaging.inbox_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE messaging.inbox_messages FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY inbox_app_permissive ON messaging.inbox_messages
+  AS PERMISSIVE FOR ALL TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY inbox_app_restrictive ON messaging.inbox_messages
+  AS RESTRICTIVE FOR ALL TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+
+CREATE POLICY inbox_worker_permissive ON messaging.inbox_messages
+  AS PERMISSIVE FOR ALL TO pasal_worker_relay
+  USING (
+    (tenant_id IS NULL AND app_security.safe_current_tenant_uuid() IS NULL)
+    OR tenant_id = app_security.safe_current_tenant_uuid()
+  )
+  WITH CHECK (
+    (tenant_id IS NULL AND app_security.safe_current_tenant_uuid() IS NULL)
+    OR tenant_id = app_security.safe_current_tenant_uuid()
+  );
+CREATE POLICY inbox_worker_restrictive ON messaging.inbox_messages
+  AS RESTRICTIVE FOR ALL TO pasal_worker_relay
+  USING (
+    (tenant_id IS NULL AND app_security.safe_current_tenant_uuid() IS NULL)
+    OR tenant_id = app_security.safe_current_tenant_uuid()
+  )
+  WITH CHECK (
+    (tenant_id IS NULL AND app_security.safe_current_tenant_uuid() IS NULL)
+    OR tenant_id = app_security.safe_current_tenant_uuid()
+  );
+
+CREATE POLICY inbox_platform_select_permissive ON messaging.inbox_messages
+  AS PERMISSIVE FOR SELECT TO pasal_platform_runtime
+  USING (true);
+
+-- CLASS C Example (messaging.notification_templates): Paired PERMISSIVE + RESTRICTIVE (global fallback + tenant overrides)
+REVOKE ALL ON messaging.notification_templates FROM PUBLIC, pasal_app_runtime, pasal_platform_runtime, pasal_worker_relay, pasal_readonly_bi;
+GRANT SELECT, INSERT, UPDATE, DELETE ON messaging.notification_templates TO pasal_app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON messaging.notification_templates TO pasal_platform_runtime;
+GRANT SELECT ON messaging.notification_templates TO pasal_worker_relay;
+
+ALTER TABLE messaging.notification_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE messaging.notification_templates FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY notif_templates_app_select_permissive ON messaging.notification_templates
+  AS PERMISSIVE FOR SELECT TO pasal_app_runtime
+  USING (tenant_id IS NULL OR tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_insert_permissive ON messaging.notification_templates
+  AS PERMISSIVE FOR INSERT TO pasal_app_runtime
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_update_permissive ON messaging.notification_templates
+  AS PERMISSIVE FOR UPDATE TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_delete_permissive ON messaging.notification_templates
+  AS PERMISSIVE FOR DELETE TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_select_restrictive ON messaging.notification_templates
+  AS RESTRICTIVE FOR SELECT TO pasal_app_runtime
+  USING (tenant_id IS NULL OR tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_insert_restrictive ON messaging.notification_templates
+  AS RESTRICTIVE FOR INSERT TO pasal_app_runtime
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_update_restrictive ON messaging.notification_templates
+  AS RESTRICTIVE FOR UPDATE TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid())
+  WITH CHECK (tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_app_delete_restrictive ON messaging.notification_templates
+  AS RESTRICTIVE FOR DELETE TO pasal_app_runtime
+  USING (tenant_id = app_security.safe_current_tenant_uuid());
+
+CREATE POLICY notif_templates_worker_select_permissive ON messaging.notification_templates
+  AS PERMISSIVE FOR SELECT TO pasal_worker_relay
+  USING (tenant_id IS NULL OR tenant_id = app_security.safe_current_tenant_uuid());
+CREATE POLICY notif_templates_worker_restrictive ON messaging.notification_templates
+  AS RESTRICTIVE FOR SELECT TO pasal_worker_relay
+  USING (tenant_id IS NULL OR tenant_id = app_security.safe_current_tenant_uuid());
+
+CREATE POLICY notif_templates_platform_permissive ON messaging.notification_templates
+  AS PERMISSIVE FOR ALL TO pasal_platform_runtime
+  USING (tenant_id IS NULL) WITH CHECK (tenant_id IS NULL);
+CREATE POLICY notif_templates_platform_restrictive ON messaging.notification_templates
+  AS RESTRICTIVE FOR ALL TO pasal_platform_runtime
+  USING (tenant_id IS NULL) WITH CHECK (tenant_id IS NULL);
 
 -- CLASS D Example (sales.orders): Paired role PERMISSIVE + TO PUBLIC RESTRICTIVE guardrail
 ALTER TABLE sales.orders ENABLE ROW LEVEL SECURITY;
@@ -253,7 +365,7 @@ Every role uses `NOINHERIT`, `NOSUPERUSER`, `NOBYPASSRLS`, zero implicit `PUBLIC
 | **Class C** | `platform.subscriptions` | DDL; Pattern A/B if ever backfilled | `SELECT` (`tenant_id = ctx`) | `SELECT, INSERT, UPDATE` (`true`) | **DENIED** (explicitly excluded) | **DENIED** |
 | **Class C** | `platform.usage_meters` | DDL; Pattern A/B if ever backfilled | `SELECT, INSERT, UPDATE` (`tenant_id = ctx`) | `SELECT, INSERT, UPDATE` (`true`) | **DENIED** (explicitly excluded) | **DENIED** |
 | **Class C** | `platform.saas_invoices` | DDL; Pattern A/B if ever backfilled | `SELECT` (`tenant_id = ctx`) | `SELECT, INSERT`; `UPDATE` pre-`ISSUED` (`true`) | **DENIED** (explicitly excluded) | **DENIED** |
-| **Class C** | `messaging.outbox_events` | DDL only | `SELECT, INSERT` (`tenant_id = ctx`) | `SELECT, INSERT` (`tenant_id IS NULL`) | `SELECT, UPDATE (status, attempts, next_retry_at)` dispatch | **DENIED** |
+| **Class C** | `messaging.outbox_events` | DDL only | `SELECT, INSERT` (`tenant_id = ctx`) | `SELECT, INSERT` (`tenant_id IS NULL`) | `SELECT` envelope cols (no `payload`), `UPDATE (status, attempts, next_retry_at)` (`PERMISSIVE` dispatch only; no worker `RESTRICTIVE`) | **DENIED** |
 | **Class C** | `messaging.inbox_messages` | DDL only | `SELECT, INSERT` (`tenant_id = ctx`) | `SELECT` (`true`) | `SELECT, INSERT` (`tenant_id = ctx` or `NULL` in global TX) | **DENIED** |
 | **Class C** | `messaging.notification_templates` | DDL; Pattern D `tenant_id IS NULL` defaults | `SELECT` (`NULL` or `ctx`); `INSERT, UPDATE, DELETE` (`tenant_id = ctx`) | `SELECT, INSERT, UPDATE, DELETE` (`tenant_id IS NULL`) | `SELECT` (`NULL` or `ctx`) | **DENIED** |
 | **Class D** | Operational Mutable Tables (incl. `devices`, `catalog.*`, `sales.orders`, `service.*`, `kitchen.*`, `inventory.items/batches/reservations/stocktakes/wastage`, `procurement.*`, `people.*`, `intelligence.*`) | DDL; Pattern A/B DML only | `SELECT, INSERT, UPDATE` (`DELETE` only on non-financial drafts/allocations where specified; `tenant_id = ctx`) | **DENIED** (audited break-glass workflow only) | `SELECT, INSERT, UPDATE` strictly inside per-event `withTenantContext` (`tenant_id = ctx`) | **DENIED** direct tables (`SELECT` via approved `reporting` views only) |
@@ -305,7 +417,10 @@ sequenceDiagram
 
 ## 5. Background Workers & Platform Support Access
 
-- **Background Workers (`pasal_worker_relay`):** Polls minimal dispatch envelopes from `messaging.outbox_events` (`FOR UPDATE SKIP LOCKED`), closes the relay transaction, and opens a fresh per-event transaction via `withTenantContext(event.tenantId, ...)` before executing consumer handlers or writing `messaging.inbox_messages`. A single DB transaction never spans two tenants.
+- **Background Workers (`pasal_worker_relay`):** Executes strictly across separate short transactions:
+  1. **Phase 1 (Cross-Tenant Envelope Poll/Claim TX):** Polls minimal dispatch envelope columns (`payload` excluded) from `messaging.outbox_events` (`FOR UPDATE SKIP LOCKED`), advances a short retry visibility lease on `next_retry_at`, and **closes the polling/claim transaction** before processing any event. Cross-tenant polling never touches tenant business tables or unrestricted payload data.
+  2. **Phase 2 (Single-Tenant Consumer TX):** Opens a fresh per-event transaction via `withTenantContext(event.tenantId, ...)` (or explicit `tenant_id IS NULL` platform scope), executes tenant-scoped consumer writes (protected by Class D `PERMISSIVE` + `TO PUBLIC` `RESTRICTIVE` RLS), records deduplication in `messaging.inbox_messages`, and reads `messaging.notification_templates` (both protected by paired `PERMISSIVE` + `RESTRICTIVE` worker policies).
+  3. **Phase 3 (Short Status Update TX):** Updates only `(status, attempts, next_retry_at)` (`PUBLISHED`, `FAILED`, or `DLQ`). A single database transaction never processes business logic across multiple tenants, and `pasal_worker_relay` never holds general cross-tenant access to Class D tenant business tables.
 - **Platform Support Break-Glass:** `pasal_platform_runtime` has zero access to Class D tenant operational tables (`sales.*`, `finance.*`, `inventory.*`). Any exceptional support inspection requires a time-bounded, ticket-referenced break-glass workflow audited immutably to `platform.platform_audit_logs` and `access.audit_logs`.
 
 See [Security Review](./security-review.md) for the complete 30-case positive and negative RLS and migration verification matrix.
